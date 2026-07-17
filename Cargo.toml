@@ -1,0 +1,36 @@
+[package]
+name = "focketcode-rs"
+version = "1.0.6"
+edition = "2024"
+description = "A minimal agentic coding harness (Rust port of focketcode) built on the focket-rs node-graph engine."
+license = "ISC"
+
+[lib]
+name = "focketcode_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "focketcode-rs"
+path = "src/main.rs"
+
+[dependencies]
+# The core graph engine (Decide/RunTools agent loop + ForkJoin swarm).
+focket-rs = "0.1.2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "process", "io-util", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+bytes = "1"
+regex = "1"
+rand = "0.9"
+dirs = "6"
+rustyline = "16"
+rpassword = "7"
+terminal_size = "0.4"
+libc = "0.2"
+chrono = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
