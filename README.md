@@ -1,0 +1,60 @@
+# focketcode-rs
+
+A minimal agentic coding harness for the terminal — the Rust port of
+[focketcode](https://github.com/medeirosjoaquim/focketcode) — built on the
+[`focket-rs`](https://crates.io/crates/focket-rs) node-graph engine.
+
+The "model ↔ tools" loop of a coding agent (à la pi.dev) expressed as a
+two-node cyclic graph: **Decide** (one LLM turn) ⇄ **RunTools** (partitioned,
+concurrency-aware tool execution), with sub-agents as isolated sub-flows and
+parallel sub-agent swarms on a focket-rs `ForkJoin`.
+
+## Install
+
+```bash
+cargo install --path .
+```
+
+## Usage
+
+```bash
+focketcode-rs                          # interactive REPL (default)
+focketcode-rs -p "list the files"      # print mode: one turn, then exit
+cat README.md | focketcode-rs -p "summarize"
+focketcode-rs --provider fake          # offline demo (no API key)
+focketcode-rs --ask                    # confirm each tool call (HITL)
+focketcode-rs --continue               # resume last session for this directory
+```
+
+Providers (pick via `/models` in the REPL; keys are stored in
+`~/.focketcode/config.json`, mode 0600):
+
+| id | protocol | env var |
+|---|---|---|
+| `zai-coding` | openai | `ZAI_CODING_CN_API_KEY` |
+| `kimi-coding` | anthropic | `KIMI_API_KEY` |
+| `minimax` | anthropic | `MINIMAX_API_KEY` |
+| `anthropic` | anthropic | `ANTHROPIC_API_KEY` |
+| `fake` | — | none (offline, drives the real tool loop) |
+
+Interactive slash commands: `/models /status /statusline /tools /tasks
+/skills /skill <name> [args] /sessions /clear /save [name] /help /quit`.
+Type `/` + Enter for a numbered menu.
+
+Built-in tools: `read write edit bash ls grep todo task parallel_tasks
+task_create task_update task_list task_get` — including hash-guarded edits
+(`read` reports a `#XXXX` content hash; `edit` refuses stale anchors).
+
+## Develop
+
+```bash
+cargo build
+cargo test          # 44 offline tests (scripted clients + canned SSE)
+```
+
+See [AGENTS.md](AGENTS.md) for the module map, porting conventions, and the
+(intentional) scope cuts vs the TypeScript original.
+
+## License
+
+ISC
