@@ -1,0 +1,502 @@
+//! The harness: wires the LLM client, tools, system prompt, and focket-rs flow
+//! into a single object you drive one user turn at a time. The LLM client lives
+//! on the shared `deps` object behind a lock, so `/models` can swap
+//! providers/models at runtime without rebuilding the flow (the Decide node
+//! reads `deps.llm` at call time).
+
+use crate::flow::{
+    ConfirmFn, EmitFn, FlowDeps, FlowEvent, ParallelSwarmOptions, SubAgentOptions,
+    build_agent_flow, run_parallel_sub_agents, run_sub_agent,
+};
+use crate::llm::{LlmError, create_client, random_base36};
+use crate::providers::{find_model, get_provider};
+use crate::skills::{Skill, format_skill_listing, load_skills};
+use crate::types::{
+    AgentShared, ContentBlock, HarnessOptions, Message, SubAgentType, Todo, ToolDef, ToolSpec,
+    Usage,
+};
+use crate::version::VERSION;
+use focket_rs::{Flow, FlowError};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Instant;
+
+/* ------------------------------- errors --------------------------------- */
+
+#[derive(Debug)]
+pub enum HarnessError {
+    UnknownProviderRegistry(String),
+    NoModels(String),
+    ModelNotFound(String, String),
+    Llm(LlmError),
+    Flow(FlowError),
+    Serde(String),
+}
+
+impl fmt::Display for HarnessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HarnessError::UnknownProviderRegistry(id) => write!(
+                f,
+                "Unknown provider \"{id}\". Available: see /models. \
+                 Built-in: fake, anthropic, zai-coding, kimi-coding, minimax."
+            ),
+            HarnessError::NoModels(id) => write!(f, "Provider \"{id}\" has no models."),
+            HarnessError::ModelNotFound(model, provider) => {
+                write!(f, "Model \"{model}\" not found on provider \"{provider}\".")
+            }
+            HarnessError::Llm(e) => write!(f, "{e}"),
+            HarnessError::Flow(e) => write!(f, "{e}"),
+            HarnessError::Serde(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for HarnessError {}
+
+/* --------------------------- system prompt ------------------------------ */
+
+pub fn build_system_prompt(cwd: &str, tools: &[ToolDef], skills: &[Skill]) -> String {
+    let tool_lines = tools
+        .iter()
+        .map(|t| format!("- {}: {}", t.name, t.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    [
+        "You are focketcode, an expert coding agent operating in a terminal.",
+        "You help the user by reading files, running commands, and editing code,",
+        "iterating until the task is done.",
+        "",
+        &format!("Working directory: {cwd}"),
+        &format!("Current date: {date}"),
+        "",
+        "## Tools",
+        "You have these tools. Call them with well-formed JSON arguments:",
+        &tool_lines,
+        &format_skill_listing(skills),
+        "",
+        "## Guidelines",
+        "- Prefer the most specific tool (read/edit/grep/ls) over bash when possible.",
+        "- Keep tool output concise; don't dump huge files. Use `grep` or `read` with",
+        "  offset/limit to inspect specific parts rather than reading whole large files.",
+        "- When editing, use exact `oldText`→`newText` replacements; verify before writing.",
+        "- `read` reports the file's content hash (#XXXX). Pass it to `edit` as `hash`",
+        "  to refuse edits on a file that changed since you read it; `edit` returns",
+        "  the new hash so follow-up edits can chain without re-reading.",
+        "- After making changes, run relevant checks (tests/build) with bash.",
+        "- For multi-step tasks (3+ steps), call the `todo` tool first to lay out a plan,",
+        "  then keep statuses current as you work (one in_progress at a time).",
+        "- For LONGER-LIVED work (spans sessions, has ordering constraints), use the",
+        "  persistent task tools: task_create / task_update / task_list / task_get.",
+        "  They store tasks on disk per project and enforce blocks/blockedBy.",
+        "- For exploration-heavy sub-tasks (read many files, deep search) that would bloat",
+        "  the context, delegate to a sub-agent via the `task` tool and use its summary.",
+        "  Use subagent_type \"explore\" for read-only research sweeps.",
+        "- For 3+ INDEPENDENT research/review tasks, run them concurrently via",
+        "  `parallel_tasks` (much faster than sequential `task` calls). Never share files.",
+        "- Be concise. Explain what you did, not what you're about to do.",
+        "- Stop calling tools and answer once the task is complete.",
+    ]
+    .join("\n")
+}
+
+pub fn to_specs(tools: &[ToolDef]) -> Vec<ToolSpec> {
+    tools
+        .iter()
+        .map(|t| ToolSpec {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            input_schema: t.input_schema.clone(),
+        })
+        .collect()
+}
+
+/* ------------------------------- session -------------------------------- */
+
+fn legacy_session_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("FOCKETCODE_SESSION_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".focketcode")
+        .join("sessions")
+}
+
+/// A stable per-directory session id: `last-<short hash of cwd>` so sessions
+/// never collide across projects (--continue resumes THIS project's last run).
+pub fn last_session_id(cwd: &str) -> String {
+    format!("last-{:x}", crate::tasks::fnv1a32_utf16(cwd))
+}
+
+/// Legacy single-blob session save (kept for library compatibility).
+pub fn save_session(name: &str, messages: &[Message]) -> PathBuf {
+    let dir = legacy_session_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(format!("{name}.json"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let json = serde_json::json!({ "name": name, "savedAt": now, "messages": messages });
+    let _ = std::fs::write(
+        &file,
+        serde_json::to_string_pretty(&json).unwrap_or_default(),
+    );
+    file
+}
+
+/// Legacy single-blob session load (migration path into JSONL).
+pub fn load_session(name: &str) -> Option<Vec<Message>> {
+    let file = legacy_session_dir().join(format!("{name}.json"));
+    let raw = std::fs::read_to_string(&file).ok()?;
+    let data: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    serde_json::from_value(data.get("messages")?.clone()).ok()
+}
+
+/* ------------------------------- harness -------------------------------- */
+
+/// Mutable refs so per-turn renderers/approvers can be swapped without rebuilds.
+struct Refs {
+    emit: EmitFn,
+    confirm: Option<ConfirmFn>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveModel {
+    pub provider: String,
+    pub model: String,
+}
+
+pub struct Harness {
+    pub tools: Vec<ToolDef>,
+    pub cwd: String,
+    flow: Flow,
+    shared: AgentShared,
+    refs: Arc<Mutex<Refs>>,
+    deps: Arc<FlowDeps>,
+    active: ActiveModel,
+    /// Skills discovered at startup (user + project). Listed in the system prompt.
+    pub skills: Vec<Skill>,
+    /// Transcript length at the last `mark_persisted` — drives delta appends.
+    persisted_count: usize,
+}
+
+impl Harness {
+    pub fn new(opts: HarnessOptions) -> Result<Harness, HarnessError> {
+        let tools = opts.tools.unwrap_or_else(crate::tools::default_tools);
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_string());
+
+        let provider = get_provider(&opts.provider)
+            .ok_or_else(|| HarnessError::UnknownProviderRegistry(opts.provider.clone()))?;
+        let model = match opts.model {
+            Some(m) => m,
+            None => provider
+                .models
+                .first()
+                .map(|m| m.id.clone())
+                .ok_or_else(|| HarnessError::NoModels(opts.provider.clone()))?,
+        };
+
+        // Discover skills once at startup (user ~/.focketcode/skills + project
+        // .focketcode/skills ancestors). Listed in the system prompt.
+        let skills = load_skills(&cwd);
+        let shared = AgentShared::new(build_system_prompt(&cwd, &tools, &skills));
+        let refs = Arc::new(Mutex::new(Refs {
+            emit: Arc::new(|_| {}),
+            confirm: None,
+        }));
+
+        let client = create_client(provider.id, &model, None).map_err(HarnessError::Llm)?;
+        let reasoning = Arc::new(AtomicBool::new(reasoning_for(provider.id, &model)));
+
+        // The deps object is shared with the flow nodes; `llm` is read at call
+        // time, so reassigning it (set_model) hot-swaps the provider/model.
+        let deps = Arc::new_cyclic(|weak: &Weak<FlowDeps>| {
+            let emit_refs = refs.clone();
+            let confirm_refs = refs.clone();
+            // `task` tool → isolated sub-agent over a fresh transcript. Reads
+            // deps lazily (via Weak) so a /models swap applies to sub-agents.
+            let spawn_sub_agent = {
+                let weak = weak.clone();
+                let refs = refs.clone();
+                Arc::new(
+                    move |prompt: String,
+                          ty: SubAgentType|
+                          -> crate::types::BoxFuture<'static, String> {
+                        let weak = weak.clone();
+                        let refs = refs.clone();
+                        Box::pin(async move {
+                            let Some(d) = weak.upgrade() else {
+                                return "Error in sub-agent: harness gone".to_string();
+                            };
+                            let id = format!("task_{}", random_base36(6));
+                            let t0 = Instant::now();
+                            let emit = { refs.lock().unwrap().emit.clone() };
+                            emit(FlowEvent::TaskStart {
+                                id: id.clone(),
+                                prompt: prompt.clone(),
+                            });
+                            match run_sub_agent(
+                                &d,
+                                &prompt,
+                                SubAgentOptions {
+                                    max_tool_rounds: None,
+                                    preset: ty,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(summary) => {
+                                    let ms = t0.elapsed().as_millis() as u64;
+                                    emit(FlowEvent::TaskEnd {
+                                        id,
+                                        result: summary.clone(),
+                                        is_error: false,
+                                        ms,
+                                    });
+                                    format!("── sub-agent ({ms}ms) ──\n{summary}")
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    let ms = t0.elapsed().as_millis() as u64;
+                                    emit(FlowEvent::TaskEnd {
+                                        id,
+                                        result: msg.clone(),
+                                        is_error: true,
+                                        ms,
+                                    });
+                                    format!("Error in sub-agent: {msg}")
+                                }
+                            }
+                        })
+                    },
+                )
+                    as Arc<
+                        dyn Fn(String, SubAgentType) -> crate::types::BoxFuture<'static, String>
+                            + Send
+                            + Sync,
+                    >
+            };
+            // `parallel_tasks` tool → N concurrent sub-agents via focket-rs ForkJoin.
+            let spawn_parallel = {
+                let weak = weak.clone();
+                Arc::new(
+                    move |prompts: Vec<String>,
+                          concurrency: Option<usize>|
+                          -> crate::types::BoxFuture<'static, Vec<String>> {
+                        let weak = weak.clone();
+                        Box::pin(async move {
+                            let Some(d) = weak.upgrade() else {
+                                return vec!["Error: harness gone".to_string()];
+                            };
+                            run_parallel_sub_agents(
+                                &d,
+                                prompts,
+                                ParallelSwarmOptions {
+                                    concurrency,
+                                    max_tool_rounds: None,
+                                },
+                            )
+                            .await
+                            .unwrap_or_else(|e| vec![format!("Error in swarm: {e}")])
+                        })
+                    },
+                )
+                    as Arc<
+                        dyn Fn(
+                                Vec<String>,
+                                Option<usize>,
+                            )
+                                -> crate::types::BoxFuture<'static, Vec<String>>
+                            + Send
+                            + Sync,
+                    >
+            };
+            FlowDeps {
+                llm: Arc::new(RwLock::new(client)),
+                specs: to_specs(&tools),
+                tools: tools.clone(),
+                cwd: cwd.clone(),
+                emit: Arc::new(move |e| {
+                    let f = emit_refs.lock().unwrap().emit.clone();
+                    f(e);
+                }),
+                confirm: Some(Arc::new(move |tc| {
+                    let c = confirm_refs.lock().unwrap().confirm.clone();
+                    Box::pin(async move {
+                        match c {
+                            Some(c) => c(tc).await,
+                            None => true,
+                        }
+                    })
+                })),
+                max_tool_rounds: opts.max_tool_rounds,
+                stream: Some(Arc::new(|c| {
+                    use std::io::Write;
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(c.as_bytes());
+                    let _ = out.flush();
+                })),
+                reasoning: reasoning.clone(),
+                spawn_sub_agent: Some(spawn_sub_agent),
+                spawn_parallel_sub_agents: Some(spawn_parallel),
+            }
+        });
+
+        let flow = build_agent_flow(&deps);
+        Ok(Harness {
+            tools,
+            cwd,
+            flow,
+            shared,
+            refs,
+            deps,
+            active: ActiveModel {
+                provider: opts.provider,
+                model,
+            },
+            skills,
+            persisted_count: 0,
+        })
+    }
+
+    /// The currently active provider/model.
+    pub fn get_active_model(&self) -> ActiveModel {
+        self.active.clone()
+    }
+
+    /// Switch provider and/or model at runtime (the /models command). Rebuilds
+    /// the client on the shared deps object; the running flow picks it up on
+    /// the next Decide. Returns MissingKeyError if the provider has no key.
+    pub fn set_model(&mut self, provider_id: &str, model: &str) -> Result<(), HarnessError> {
+        let provider = get_provider(provider_id)
+            .ok_or_else(|| HarnessError::UnknownProviderRegistry(provider_id.to_string()))?;
+        if find_model(provider, model).is_none() {
+            return Err(HarnessError::ModelNotFound(
+                model.to_string(),
+                provider_id.to_string(),
+            ));
+        }
+        let client = create_client(provider_id, model, None).map_err(HarnessError::Llm)?;
+        *self.deps.llm.write().unwrap() = client;
+        self.deps
+            .reasoning
+            .store(reasoning_for(provider_id, model), Ordering::Relaxed);
+        self.active = ActiveModel {
+            provider: provider_id.to_string(),
+            model: model.to_string(),
+        };
+        Ok(())
+    }
+
+    /// The LLM client's display name (for the REPL header).
+    pub fn llm_name(&self) -> String {
+        self.deps.llm.read().unwrap().name().to_string()
+    }
+
+    /// Seed the transcript (e.g. from a loaded session).
+    pub fn seed(&mut self, messages: Vec<Message>) {
+        self.shared.messages = messages;
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.shared.messages
+    }
+
+    /// The current live task list (mutated by the `todo` tool).
+    pub fn todos(&self) -> &[Todo] {
+        &self.shared.todos
+    }
+
+    /// Cumulative session token usage (input + output).
+    pub fn usage(&self) -> Usage {
+        self.shared.usage.clone()
+    }
+
+    /// The active model's context window (from the provider catalog), if any.
+    pub fn context_window(&self) -> Option<u64> {
+        get_provider(&self.active.provider)
+            .and_then(|p| find_model(p, &self.active.model))
+            .and_then(|m| m.context_window)
+    }
+
+    /// Install a per-tool approval callback (the HITL seam).
+    pub fn set_confirm(&mut self, confirm: Option<ConfirmFn>) {
+        self.refs.lock().unwrap().confirm = confirm;
+    }
+
+    /// Mark the current transcript length as persisted.
+    pub fn mark_persisted(&mut self) {
+        self.persisted_count = self.shared.messages.len();
+    }
+
+    /// Messages added since the last `mark_persisted` (the unsaved delta).
+    pub fn new_messages(&self) -> &[Message] {
+        &self.shared.messages[self.persisted_count..]
+    }
+
+    /// Run one user turn. Appends the user message, drives the agent loop to
+    /// completion, and returns the final assistant text.
+    pub async fn prompt(&mut self, text: &str, emit: EmitFn) -> Result<String, HarnessError> {
+        self.shared.messages.push(Message::user_text(text));
+        self.shared.tool_rounds = 0;
+        self.shared.pending = vec![];
+        self.refs.lock().unwrap().emit = emit.clone();
+        // Signal turn start so the renderer can show a live indicator during the
+        // (often multi-second) gap before the first token.
+        emit(FlowEvent::TurnStart {
+            reasoning: self.deps.reasoning.load(Ordering::Relaxed),
+        });
+
+        let mut shared_json =
+            serde_json::to_value(&self.shared).map_err(|e| HarnessError::Serde(e.to_string()))?;
+        self.flow
+            .run(&mut shared_json, None)
+            .await
+            .map_err(HarnessError::Flow)?;
+        self.shared =
+            serde_json::from_value(shared_json).map_err(|e| HarnessError::Serde(e.to_string()))?;
+
+        let last_assistant = self
+            .shared
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant");
+        let text = last_assistant
+            .map(|m| {
+                m.content
+                    .iter()
+                    .filter_map(ContentBlock::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        emit(FlowEvent::TurnEnd {
+            tool_rounds: self.shared.tool_rounds,
+        });
+        Ok(text)
+    }
+}
+
+/// Whether the model is flagged as a reasoning model (registry-driven).
+fn reasoning_for(provider_id: &str, model: &str) -> bool {
+    get_provider(provider_id)
+        .and_then(|p| find_model(p, model))
+        .is_some_and(|m| m.reasoning)
+}
+
+/// focketcode version (for /status).
+pub fn version() -> &'static str {
+    VERSION
+}
