@@ -74,14 +74,29 @@ pub struct ClientOpts {
 }
 
 /// Parse a `text/event-stream` byte stream, invoking `on_data(json_str)` for
-/// each `data:` line (comments / non-data lines skipped).
-async fn read_sse<S>(mut stream: S, mut on_data: impl FnMut(String))
+/// each `data:` line (comments / non-data lines skipped). Returns `true` when
+/// the run was cancelled cooperatively via `signal` (Ctrl+C), `false` on a
+/// normally-closing or errored stream.
+async fn read_sse<S>(
+    mut stream: S,
+    signal: Option<crate::types::CancellationToken>,
+    mut on_data: impl FnMut(String),
+) -> bool
 where
     S: StreamExt<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
 {
     let mut buf = String::new();
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else { break };
+    loop {
+        let next = match &signal {
+            Some(sig) => {
+                tokio::select! {
+                    _ = sig.cancelled() => return true,
+                    chunk = stream.next() => chunk,
+                }
+            }
+            None => stream.next().await,
+        };
+        let Some(Ok(chunk)) = next else { break };
         buf.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(nl) = buf.find('\n') {
             let raw_line = buf[..nl].to_string();
@@ -93,6 +108,18 @@ where
             on_data(line[5..].trim().to_string());
         }
     }
+    false
+}
+
+/// Shared client-build options: a connect timeout so dead endpoints fail fast,
+/// and a per-read timeout so a stalled SSE stream (server goes silent
+/// mid-response) errors out instead of hanging the agent loop forever.
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(120))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /* ============================== Anthropic ============================== */
@@ -110,7 +137,7 @@ impl AnthropicClient {
         AnthropicClient {
             name: provider_id.to_string(),
             opts,
-            http: reqwest::Client::new(),
+            http: http_client(),
         }
     }
 }
@@ -216,7 +243,7 @@ impl LlmClient for AnthropicClient {
         let mut stop_reason: Option<String> = None;
         let mut usage: Option<TokenUsage> = None;
 
-        read_sse(resp.bytes_stream(), |data| {
+        let cancelled_sse = read_sse(resp.bytes_stream(), req.signal.clone(), |data| {
             let Ok(ev) = serde_json::from_str::<Value>(&data) else {
                 return;
             };
@@ -334,6 +361,9 @@ impl LlmClient for AnthropicClient {
             }
         })
         .await;
+    if cancelled_sse {
+        return Err(LlmError::msg("cancelled by user (Ctrl+C)"));
+    }
 
         let mut content: Vec<ContentBlock> = Vec::new();
         for acc in blocks {
@@ -391,7 +421,7 @@ impl OpenAiCompatibleClient {
         OpenAiCompatibleClient {
             name: provider_id.to_string(),
             opts,
-            http: reqwest::Client::new(),
+            http: http_client(),
         }
     }
 }
@@ -538,7 +568,7 @@ impl LlmClient for OpenAiCompatibleClient {
         let mut finish_reason = "stop".to_string();
         let mut usage: Option<TokenUsage> = None;
 
-        read_sse(resp.bytes_stream(), |data| {
+        let cancelled_sse = read_sse(resp.bytes_stream(), req.signal.clone(), |data| {
             if data == "[DONE]" {
                 return;
             }
@@ -615,6 +645,9 @@ impl LlmClient for OpenAiCompatibleClient {
             }
         })
         .await;
+    if cancelled_sse {
+        return Err(LlmError::msg("cancelled by user (Ctrl+C)"));
+    }
 
         // Assemble into Anthropic-shape ContentBlocks.
         let mut blocks: Vec<ContentBlock> = Vec::new();

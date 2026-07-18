@@ -119,6 +119,11 @@ pub struct FlowDeps {
     /// Optional cheaper client for sub-agents (`task` / `parallel_tasks`), from
     /// `FOCKETCODE_SUBAGENT_MODEL`. None ⇒ sub-agents use the parent's client.
     pub sub_llm: Option<Arc<RwLock<Arc<dyn LlmClient>>>>,
+    /// Mid-turn user input: lines the user typed while the agent was working.
+    /// Drained by Decide before each model call (injected as user messages), so
+    /// new guidance reaches the model at the next opportunity. None ⇒ no
+    /// injection (sub-agents never take the parent's queue).
+    pub injections: Option<crate::keys::InjectionQueue>,
     /// Spawn an isolated sub-agent (the `task` tool). Bounds recursion.
     pub spawn_sub_agent:
         Option<Arc<dyn Fn(String, SubAgentType) -> BoxFuture<'static, String> + Send + Sync>>,
@@ -168,6 +173,19 @@ impl FlowNode for Decide {
     impl_node_core!(core);
 
     async fn prep(&self, shared: &mut Shared) -> Result<Value> {
+        // Mid-turn injection: anything the user typed while the agent worked
+        // joins the transcript as fresh user messages BEFORE the model call,
+        // so the model sees new guidance at the next opportunity.
+        if let Some(queue) = &self.deps.injections {
+            let queued: Vec<String> = std::mem::take(&mut *queue.lock().unwrap());
+            if !queued.is_empty() {
+                let mut agent = shared_to_agent(shared)?;
+                for text in queued {
+                    agent.messages.push(Message::user_text(text));
+                }
+                *shared = agent_to_shared(&agent)?;
+            }
+        }
         Ok(shared.clone())
     }
 
@@ -667,6 +685,7 @@ pub async fn run_sub_agent(
             .clone()
             .unwrap_or_else(|| parent_deps.llm.clone()),
         sub_llm: None, // sub-agents cannot spawn further sub-agents anyway
+        injections: None, // sub-agents never see the parent's mid-turn input
         specs: sub_specs,
         tools: sub_tools,
         cwd: parent_deps.cwd.clone(),
@@ -739,6 +758,7 @@ impl FlowNode for SubAgentBranch {
             max_tool_rounds: self.deps.max_tool_rounds,
             stream: self.deps.stream.clone(),
             reasoning: self.deps.reasoning.clone(),
+            injections: None, // swarm branches stay isolated too
             spawn_sub_agent: self.deps.spawn_sub_agent.clone(),
             spawn_parallel_sub_agents: self.deps.spawn_parallel_sub_agents.clone(),
         });

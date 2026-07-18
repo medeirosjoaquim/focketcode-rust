@@ -630,6 +630,9 @@ impl TerminalRenderer {
                 Self::end_inline_locked(&mut inner);
             }
             FlowEvent::TurnEnd { tool_rounds } => {
+                // Close any open inline stream (an interrupted turn may end
+                // mid-text, without an assistant_done to close it).
+                Self::end_inline_locked(&mut inner);
                 stdout_write(&dim(&format!("  ── {tool_rounds} tool round(s) ──\n")));
                 stdout_write("\n");
             }

@@ -128,6 +128,7 @@ pub fn deps_for_extra(
         stream: None,
         reasoning: Arc::new(AtomicBool::new(false)),
         sub_llm: None,
+        injections: None,
         spawn_sub_agent: None,
         spawn_parallel_sub_agents: None,
     });

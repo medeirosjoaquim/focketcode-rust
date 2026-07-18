@@ -180,3 +180,79 @@ async fn multiple_calls_one_round() {
 }
 
 use focketcode_rs::types::AssistantTurn;
+
+/* ------------------------- cancellation (Ctrl+C) ------------------------ */
+
+use focketcode_rs::flow::{FlowDeps, build_agent_flow};
+use focketcode_rs::harness::{build_system_prompt, to_specs};
+use focketcode_rs::tools::default_tools;
+use focketcode_rs::types::{
+    AgentShared, CancellationToken, CompleteRequest, LlmClient, Message, StreamDelta,
+};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
+
+/// A client whose turn never completes until the run's cancellation token
+/// fires — the stalled-provider scenario.
+struct HangingClient;
+
+#[async_trait::async_trait]
+impl LlmClient for HangingClient {
+    fn name(&self) -> &str {
+        "hanging"
+    }
+    async fn complete(
+        &self,
+        req: &CompleteRequest,
+        _on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+    ) -> Result<AssistantTurn, focketcode_rs::llm::LlmError> {
+        match &req.signal {
+            Some(sig) => {
+                sig.cancelled().await;
+                Err(focketcode_rs::llm::LlmError::msg(
+                    "cancelled by user (Ctrl+C)",
+                ))
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_the_flow_token_aborts_a_hung_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let tools = default_tools();
+    let mut agent = AgentShared::new(build_system_prompt(&cwd, &tools, &[]));
+    agent.messages.push(Message::user_text("hang"));
+    let deps = Arc::new(FlowDeps {
+        llm: Arc::new(RwLock::new(Arc::new(HangingClient))),
+        specs: to_specs(&tools),
+        tools,
+        cwd: cwd.clone(),
+        emit: Arc::new(|_| {}),
+        confirm: None,
+        max_tool_rounds: 10,
+        stream: None,
+        reasoning: Arc::new(AtomicBool::new(false)),
+        sub_llm: None,
+        injections: None,
+        spawn_sub_agent: None,
+        spawn_parallel_sub_agents: None,
+    });
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let flow = build_agent_flow(&deps);
+    let mut shared = serde_json::to_value(&agent).unwrap();
+    let started = std::time::Instant::now();
+    let err = flow.run(&mut shared, Some(token)).await.unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "got: {err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "cancellation took too long"
+    );
+}

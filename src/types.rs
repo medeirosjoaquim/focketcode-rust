@@ -305,4 +305,6 @@ pub struct HarnessOptions {
     pub ask: bool,
     /// Tools to enable. Defaults to the built-in set.
     pub tools: Option<Vec<ToolDef>>,
+    /// Optional pre-built client (SDK/tests); skips registry key resolution.
+    pub client_override: Option<Arc<dyn LlmClient>>,
 }

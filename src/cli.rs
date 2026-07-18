@@ -12,6 +12,7 @@
 use crate::config::{get_config_path, get_status_line, has_key, load_config, set_status_line};
 use crate::flow::{ConfirmFn, FlowEvent};
 use crate::harness::{Harness, HarnessError, last_session_id, load_session};
+use crate::keys::{KeyWatcher, new_suspend_flag, take_injection};
 use crate::menu_history::record_recent_command;
 use crate::picker::pick_model;
 use crate::providers::get_provider;
@@ -26,6 +27,7 @@ use crate::tasks::format_task_list;
 use crate::types::HarnessOptions;
 use crate::version::VERSION;
 use std::io::Write as IoWrite;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 fn out(s: &str) {
@@ -76,6 +78,7 @@ fn parse_args(argv: &[String]) -> ParsedArgs {
         max_tool_rounds: 25,
         ask: false,
         tools: None,
+        client_override: None,
     };
     let mut positional: Vec<String> = vec![];
     let mut print = false;
@@ -326,19 +329,28 @@ fn resolve_slash_command(input: &str, skills: &[crate::skills::Skill]) -> Option
 /// (one source, never a double-read).
 struct LineReader {
     rl: Arc<Mutex<rustyline::DefaultEditor>>,
+    /// Pauses the mid-turn key watcher while a sub-prompt owns stdin.
+    suspend: crate::keys::SuspendFlag,
 }
 
 impl LineReader {
     fn new() -> rustyline::Result<LineReader> {
         Ok(LineReader {
             rl: Arc::new(Mutex::new(rustyline::DefaultEditor::new()?)),
+            suspend: new_suspend_flag(),
         })
+    }
+
+    /// The flag that pauses the mid-turn key watcher while a prompt owns stdin.
+    fn suspend_flag(&self) -> crate::keys::SuspendFlag {
+        self.suspend.clone()
     }
 
     async fn next_line(&self, prompt: &str) -> Option<String> {
         let rl = self.rl.clone();
         let p = prompt.to_string();
-        tokio::task::spawn_blocking(move || {
+        self.suspend.store(true, Ordering::Relaxed);
+        let r = tokio::task::spawn_blocking(move || {
             let mut rl = rl.lock().unwrap();
             match rl.readline(&p) {
                 Ok(line) => {
@@ -348,21 +360,24 @@ impl LineReader {
                 Err(_) => None,
             }
         })
-        .await
-        .ok()?
+        .await;
+        self.suspend.store(false, Ordering::Relaxed);
+        r.ok()?
     }
 
     /// Masked read for API keys (falls back to plain if no TTY).
     async fn read_secret(&self, prompt: &str) -> String {
         let p = prompt.to_string();
-        tokio::task::spawn_blocking(move || {
+        self.suspend.store(true, Ordering::Relaxed);
+        let r = tokio::task::spawn_blocking(move || {
             rpassword::prompt_password(&p)
                 .unwrap_or_default()
                 .trim()
                 .to_string()
         })
-        .await
-        .unwrap_or_default()
+        .await;
+        self.suspend.store(false, Ordering::Relaxed);
+        r.unwrap_or_default()
     }
 }
 
@@ -619,7 +634,7 @@ async fn run_interactive_with_reader(
 ) -> rustyline::Result<()> {
     let active = harness.get_active_model();
     out(&format!(
-        "\x1b[1mfocketcode\x1b[0m \x1b[2mv{VERSION}\x1b[0m — model: {}/{} | cwd: {}\n  Type your request. Type / for commands & skills, /models to switch provider, /quit to exit.\n\n",
+        "\x1b[1mfocketcode\x1b[0m \x1b[2mv{VERSION}\x1b[0m — model: {}/{} | cwd: {}\n  Type your request. Type / for commands & skills, /models to switch provider, /quit to exit.\n  \x1b[2mesc interrupts a turn (context kept); typing mid-turn queues input into the conversation.\x1b[0m\n\n",
         active.provider, active.model, harness.cwd
     ));
 
@@ -649,10 +664,18 @@ async fn run_interactive_with_reader(
             out(&format!("\x1b[2m{text}\x1b[0m\n"));
         }
 
-        let Some(line) = reader.next_line("\x1b[36m❯\x1b[0m ").await else {
-            break;
+        // Mid-turn input typed while the agent worked takes priority: process
+        // queued lines (in order) before asking for fresh input.
+        let mut line = match take_injection(&harness.injections()) {
+            Some(queued) => {
+                out(&format!("\x1b[36m❯\x1b[0m \x1b[2m{queued} (queued)\x1b[0m\n"));
+                queued
+            }
+            None => match reader.next_line("\x1b[36m❯\x1b[0m ").await {
+                Some(l) => l,
+                None => break,
+            },
         };
-        let mut line = line;
         // Typing "/" then Enter opens the (line-based) command menu.
         if line.trim() == "/" {
             match run_command_menu(&reader, &harness.skills).await {
@@ -814,23 +837,7 @@ async fn run_interactive_with_reader(
                                         "  \x1b[35m❯ loading skill: {}\x1b[0m\n\n",
                                         skill.name
                                     ));
-                                    let renderer = terminal_renderer();
-                                    if let Err(e) = harness
-                                        .prompt(
-                                            &text,
-                                            Arc::new(move |ev: FlowEvent| renderer.on_event(&ev)),
-                                        )
-                                        .await
-                                    {
-                                        out(&format!("\x1b[31m  Error: {e}\x1b[0m\n"));
-                                    }
-                                    out("\n");
-                                    append_messages(
-                                        &harness.cwd,
-                                        &session_id,
-                                        harness.new_messages(),
-                                    );
-                                    harness.mark_persisted();
+                                    drive_turn(&mut harness, &text, &reader, &session_id).await;
                                 }
                             }
                         }
@@ -876,22 +883,40 @@ async fn run_interactive_with_reader(
         }
 
         // Drive one agent turn.
-        let renderer = terminal_renderer();
         out("\n");
-        if let Err(e) = harness
-            .prompt(
-                &input,
-                Arc::new(move |ev: FlowEvent| renderer.on_event(&ev)),
-            )
-            .await
-        {
-            out(&format!("\x1b[31m  Error: {e}\x1b[0m\n"));
-        }
-        out("\n");
-        append_messages(&harness.cwd, &session_id, harness.new_messages());
-        harness.mark_persisted();
+        drive_turn(&mut harness, &input, &reader, &session_id).await;
     }
     Ok(())
+}
+
+/// Drive one agent turn with the mid-turn key watcher armed: ESC/Ctrl+C
+/// interrupts the model (context kept), and lines typed mid-turn are queued
+/// into the conversation (injected at the next model call, or processed as
+/// follow-up input after the turn). Then persist the transcript delta.
+async fn drive_turn(harness: &mut Harness, input: &str, reader: &Arc<LineReader>, session_id: &str) {
+    let renderer = terminal_renderer();
+    let outcome = {
+        // Watcher lives exactly for the turn; dropped (terminal restored) here.
+        let _watcher = KeyWatcher::start(
+            harness.interrupt_handle(),
+            harness.injections(),
+            reader.suspend_flag(),
+        );
+        harness
+            .prompt(input, Arc::new(move |ev: FlowEvent| renderer.on_event(&ev)))
+            .await
+    };
+    match outcome {
+        Ok(o) => {
+            if o.interrupted {
+                out("\x1b[2m  (turn interrupted — context kept)\x1b[0m\n");
+            }
+        }
+        Err(e) => out(&format!("\x1b[31m  Error: {e}\x1b[0m\n")),
+    }
+    out("\n");
+    append_messages(&harness.cwd, session_id, harness.new_messages());
+    harness.mark_persisted();
 }
 
 /* --------------------------------- main --------------------------------- */
@@ -933,6 +958,10 @@ async fn async_main() -> Result<i32, HarnessError> {
         }
     };
 
+    // Ctrl+C during a turn cancels it cooperatively (LLM stream, running
+    // tools); at any other time — or on a second press — exit with code 130.
+    install_ctrlc_watcher(harness.interrupt_handle());
+
     if parsed.print {
         let piped = read_stdin().await;
         let prompt_text = [parsed.positional.join("\n\n"), piped]
@@ -963,4 +992,29 @@ pub async fn run() -> i32 {
             1
         }
     }
+}
+
+/// Watch for SIGINT: while a turn is running, cancel it cooperatively via the
+/// harness's interrupt slot (the LLM stream, tools, and the flow all observe
+/// the token); otherwise — or on a second press — exit with the customary 130.
+/// During line editing, rustyline captures ^C as a keypress before SIGINT is
+/// raised, so this watcher only fires while the agent is actually working.
+fn install_ctrlc_watcher(
+    slot: std::sync::Arc<std::sync::Mutex<Option<focket_rs::CancellationToken>>>,
+) {
+    tokio::spawn(async move {
+        loop {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            let token = slot.lock().unwrap().take();
+            match token {
+                Some(token) => {
+                    err_out("\x1b[2m^C — cancelling turn (Ctrl+C again to exit)\x1b[0m\n");
+                    token.cancel();
+                }
+                None => std::process::exit(130),
+            }
+        }
+    });
 }

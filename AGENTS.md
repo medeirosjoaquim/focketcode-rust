@@ -21,12 +21,19 @@ Decide ── "tools" ──▶ RunTools ── default edge ──▶ Decide
 - Swarms (`parallel_tasks` tool) = focket-rs **`ForkJoin`** with bounded
   concurrency, `fail_fast: false`, per-branch event buffering + serialized
   flush.
+- **ESC interrupts the model** (context kept): the turn aborts cooperatively,
+  committed assistant turns/tool results stay in the transcript, and partial
+  streamed text is appended as a truncated assistant message.
+- **Mid-turn input injection**: lines typed while the agent works are queued
+  (`keys.rs` → `FlowDeps.injections`) and injected as user messages before the
+  next model call (Decide.prep); leftovers are processed as follow-up input
+  after the turn.
 
 ## Build / test / run
 
 ```bash
 cargo build                      # dev build
-cargo test                       # 66 tests, all offline (scripted/canned SSE)
+cargo test                       # 68 tests, all offline (scripted/canned SSE)
 cargo run -- --provider fake     # interactive REPL, offline demo (no API key)
 cargo run -- -p "list the files" # print mode (one turn, then exit)
 cargo install --path .           # installs the `focket` binary (package stays `focketcode-rs`)
@@ -45,7 +52,8 @@ cargo install --path .           # installs the `focket` binary (package stays `
 | `src/llm.rs` | `AnthropicClient` (SSE), `OpenAiCompatibleClient` (SSE), `FakeClient`, `create_client` factory |
 | `src/tools.rs` | 14 built-in tools + FNV-1a (UTF-16) file hash + output caps |
 | `src/tasks.rs` | persistent task store (`blocks`/`blocked_by`, symmetric edges) |
-| `src/harness.rs` | `Harness`: system prompt, sessions glue, hot-swap `set_model` |
+| `src/harness.rs` | `Harness`: system prompt, sessions glue, hot-swap `set_model`, per-turn interrupt token, `prompt() → PromptOutcome` (context kept on abort, partial-text tap) |
+| `src/keys.rs` | mid-turn key watcher (termios): ESC/Ctrl+C cancels the turn, typed lines queue into `injections`; pause flag for sub-prompts |
 | `src/cli.rs` | args, print mode, REPL, slash commands, exit codes |
 | `src/render.rs` | markdown→ANSI, spinner, 💭 thinking, todo panel |
 | `src/providers.rs` | 5-provider registry (fake/anthropic/zai-coding/kimi-coding/minimax) |
@@ -58,11 +66,16 @@ cargo install --path .           # installs the `focket` binary (package stays `
 | `src/menu_history.rs` | MRU slash commands |
 | `src/version.rs` | `VERSION` = crate version |
 
-Tests (`tests/`): `agent.rs` (7), `hashguard.rs` (6), `tasks_store.rs` (8),
+- The `/` command menu is a simple numbered line-based menu (type `/` +
+  Enter); slash commands work identically typed out, including mid-sentence
+  `/skill:name` resolution. The REPL uses `rustyline` (editing + history).
+
+Tests (`tests/`): `agent.rs` (8), `hashguard.rs` (6), `tasks_store.rs` (8),
 `subagents.rs` (6), `providers_config.rs` (3), `render.rs` (7),
-`statusline.rs` (4), `wire.rs` (4, canned-SSE wire tests), plus
-`request_prep.rs` (11, elision + thinking strip) and `web_fetch.rs` (10,
-conversion + local-server fetch). Helpers in `tests/common/mod.rs`.
+`statusline.rs` (4), `wire.rs` (5, canned-SSE wire tests), `interrupt.rs` (5,
+ESC interrupt + injection), plus `request_prep.rs` (11, elision + thinking
+strip) and `web_fetch.rs` (10, conversion + local-server fetch). Helpers in
+`tests/common/mod.rs`.
 
 ## Conventions & gotchas
 
@@ -94,6 +107,20 @@ conversion + local-server fetch). Helpers in `tests/common/mod.rs`.
   a lock (`std::env::set_var` is `unsafe` in edition 2024).
 - The kimi-coding provider must send `User-Agent: KimiCLI/1.5` (registered in
   `providers.rs`) — the endpoint rejects other user agents.
-- The `/` command menu is a simple numbered line-based menu (type `/` +
-  Enter); slash commands work identically typed out, including mid-sentence
-  `/skill:name` resolution. The REPL uses `rustyline` (editing + history).
+- **ESC / Ctrl+C**: `cli.rs` installs a SIGINT watcher over the harness's
+  interrupt slot, and arms a termios key watcher (`keys.rs`) around every
+  turn — ESC or a byte-level ^C cancels the token: the flow aborts, `read_sse`
+  stops streaming (clients also have 15s connect / 120s per-read timeouts so
+  stalled providers fail instead of hanging), and `bash` kills the child.
+  `Harness.prompt` then re-syncs `shared` (completed rounds survive), appends
+  any tapped partial text as a truncated assistant message, and returns
+  `PromptOutcome { interrupted: true }` — the REPL prints "(turn interrupted —
+  context kept)". A second Ctrl+C (or one at idle) exits with code 130.
+  During line editing rustyline consumes ^C as a keypress before SIGINT fires;
+  the watcher's `suspend` flag keeps it from fighting rustyline / --ask /
+  read_secret sub-prompts for stdin.
+- **Mid-turn injection**: `keys.rs` queues typed lines into
+  `FlowDeps.injections`; `Decide.prep` drains the queue into the transcript
+  (user messages) before each model call. Sub-agents/swarm branches get
+  `injections: None` — queued input only ever reaches the main flow. Lines
+  left over when the turn ends are popped first at the next REPL prompt.

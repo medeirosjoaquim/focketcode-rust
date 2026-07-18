@@ -8,6 +8,7 @@ use crate::flow::{
     ConfirmFn, EmitFn, FlowDeps, FlowEvent, ParallelSwarmOptions, SubAgentOptions,
     build_agent_flow, run_parallel_sub_agents, run_sub_agent,
 };
+use crate::keys::{InjectionQueue, new_injection_queue};
 use crate::llm::{LlmError, create_client, random_base36};
 use crate::providers::{find_model, get_provider};
 use crate::skills::{Skill, format_skill_listing, load_skills};
@@ -16,7 +17,7 @@ use crate::types::{
     Usage,
 };
 use crate::version::VERSION;
-use focket_rs::{Flow, FlowError};
+use focket_rs::{CancellationToken, Flow, FlowError};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,6 +186,11 @@ pub struct Harness {
     pub skills: Vec<Skill>,
     /// Transcript length at the last `mark_persisted` — drives delta appends.
     persisted_count: usize,
+    /// Cancellation token for the in-flight turn. The CLI's Ctrl+C watcher
+    /// takes and cancels it; `None` between turns.
+    interrupt: Arc<Mutex<Option<CancellationToken>>>,
+    /// Lines the user typed mid-turn, injected at the next model call.
+    injections: InjectionQueue,
 }
 
 impl Harness {
@@ -214,7 +220,10 @@ impl Harness {
             confirm: None,
         }));
 
-        let client = create_client(provider.id, &model, None).map_err(HarnessError::Llm)?;
+        let client = match opts.client_override {
+            Some(c) => c,
+            None => create_client(provider.id, &model, None).map_err(HarnessError::Llm)?,
+        };
         let reasoning = Arc::new(AtomicBool::new(reasoning_for(provider.id, &model)));
 
         // Optional cheaper model for sub-agents: FOCKETCODE_SUBAGENT_MODEL as
@@ -238,6 +247,10 @@ impl Harness {
                     }
                 }
             });
+
+        // The mid-turn input queue: the CLI's key watcher pushes lines here;
+        // Decide drains it before each model call.
+        let injections = new_injection_queue();
 
         // The deps object is shared with the flow nodes; `llm` is read at call
         // time, so reassigning it (set_model) hot-swaps the provider/model.
@@ -369,6 +382,7 @@ impl Harness {
                 })),
                 reasoning: reasoning.clone(),
                 sub_llm,
+                injections: Some(injections.clone()),
                 spawn_sub_agent: Some(spawn_sub_agent),
                 spawn_parallel_sub_agents: Some(spawn_parallel),
             }
@@ -388,7 +402,22 @@ impl Harness {
             },
             skills,
             persisted_count: 0,
+            interrupt: Arc::new(Mutex::new(None)),
+            injections,
         })
+    }
+
+    /// Handle to the in-flight turn's cancellation token. Take + cancel it to
+    /// abort the current turn cooperatively (LLM stream, running tools).
+    pub fn interrupt_handle(&self) -> Arc<Mutex<Option<CancellationToken>>> {
+        self.interrupt.clone()
+    }
+
+    /// The mid-turn input queue. Lines pushed here are injected into the
+    /// transcript (as user messages) before the next model call — or processed
+    /// by the REPL as follow-up input when the turn ends first.
+    pub fn injections(&self) -> InjectionQueue {
+        self.injections.clone()
     }
 
     /// The currently active provider/model.
@@ -467,34 +496,95 @@ impl Harness {
     }
 
     /// Run one user turn. Appends the user message, drives the agent loop to
-    /// completion, and returns the final assistant text.
-    pub async fn prompt(&mut self, text: &str, emit: EmitFn) -> Result<String, HarnessError> {
+    /// completion, and returns the outcome (final assistant text + whether the
+    /// turn was interrupted via ESC/Ctrl+C).
+    ///
+    /// On interruption the CONTEXT IS KEPT: every committed assistant turn and
+    /// tool result stays in the transcript, and any partial streamed text is
+    /// appended as a (truncated) assistant message — so the next turn resumes
+    /// from exactly where the agent was stopped.
+    pub async fn prompt(
+        &mut self,
+        text: &str,
+        emit: EmitFn,
+    ) -> Result<PromptOutcome, HarnessError> {
         self.shared.messages.push(Message::user_text(text));
         self.shared.tool_rounds = 0;
         self.shared.pending = vec![];
-        self.refs.lock().unwrap().emit = emit.clone();
+        // Tap the event stream for streamed-but-uncommitted assistant text, so
+        // an interrupted turn doesn't lose the tokens already produced.
+        let tap = Arc::new(PartialTextTap::new());
+        let tapped_emit: EmitFn = {
+            let tap = tap.clone();
+            Arc::new(move |e| {
+                tap.on_event(&e);
+                emit(e);
+            })
+        };
+        self.refs.lock().unwrap().emit = tapped_emit.clone();
         // Signal turn start so the renderer can show a live indicator during the
         // (often multi-second) gap before the first token.
-        emit(FlowEvent::TurnStart {
+        tapped_emit(FlowEvent::TurnStart {
             reasoning: self.deps.reasoning.load(Ordering::Relaxed),
         });
 
         let mut shared_json =
             serde_json::to_value(&self.shared).map_err(|e| HarnessError::Serde(e.to_string()))?;
-        self.flow
-            .run(&mut shared_json, None)
-            .await
-            .map_err(HarnessError::Flow)?;
+        // Arm the interrupt slot: the CLI's ESC/Ctrl+C watcher cancels this
+        // token to abort the turn cooperatively.
+        let turn_token = CancellationToken::new();
+        *self.interrupt.lock().unwrap() = Some(turn_token.clone());
+        let run_result = self.flow.run(&mut shared_json, Some(turn_token.clone())).await;
+        *self.interrupt.lock().unwrap() = None;
+        // ALWAYS re-sync from the flow's shared state — even on error. Completed
+        // rounds (assistant turns, tool results, injected user lines) survive an
+        // abort: that's the "context so far".
         self.shared =
             serde_json::from_value(shared_json).map_err(|e| HarnessError::Serde(e.to_string()))?;
 
-        let last_assistant = self
-            .shared
+        let interrupted = turn_token.is_cancelled()
+            || matches!(&run_result, Err(e) if e.is_aborted());
+        if interrupted {
+            // Keep the partial streamed text (if any) as a truncated assistant
+            // message, so the model sees its own cut-off output next turn.
+            let partial = tap.take();
+            if !partial.trim().is_empty() {
+                self.shared.messages.push(Message::assistant(vec![
+                    ContentBlock::Text {
+                        text: partial.trim().to_string(),
+                    },
+                ]));
+            }
+            let text = self.last_assistant_text();
+            tapped_emit(FlowEvent::TurnEnd {
+                tool_rounds: self.shared.tool_rounds,
+            });
+            return Ok(PromptOutcome {
+                text,
+                interrupted: true,
+            });
+        }
+        if let Err(e) = run_result {
+            return Err(HarnessError::Flow(e));
+        }
+
+        let text = self.last_assistant_text();
+        tapped_emit(FlowEvent::TurnEnd {
+            tool_rounds: self.shared.tool_rounds,
+        });
+        Ok(PromptOutcome {
+            text,
+            interrupted: false,
+        })
+    }
+
+    /// The last assistant message's joined text (trimmed), or "".
+    fn last_assistant_text(&self) -> String {
+        self.shared
             .messages
             .iter()
             .rev()
-            .find(|m| m.role == "assistant");
-        let text = last_assistant
+            .find(|m| m.role == "assistant")
             .map(|m| {
                 m.content
                     .iter()
@@ -504,11 +594,63 @@ impl Harness {
             })
             .unwrap_or_default()
             .trim()
-            .to_string();
-        emit(FlowEvent::TurnEnd {
-            tool_rounds: self.shared.tool_rounds,
-        });
-        Ok(text)
+            .to_string()
+    }
+}
+
+/// The outcome of one user turn.
+#[derive(Clone, Debug)]
+pub struct PromptOutcome {
+    /// The final assistant text (partial when interrupted).
+    pub text: String,
+    /// True when the turn was aborted (ESC/Ctrl+C) before the model finished.
+    pub interrupted: bool,
+}
+
+/// Captures streamed assistant text that hasn't been committed to the
+/// transcript yet, so an interrupted turn can keep it. Buffers `Text` deltas;
+/// cleared whenever an assistant message is committed (its text is already in
+/// the transcript then) and paused inside sub-agents (their text isn't ours).
+struct PartialTextTap {
+    buf: Mutex<String>,
+    in_sub_agent: AtomicBool,
+}
+
+impl PartialTextTap {
+    fn new() -> Self {
+        PartialTextTap {
+            buf: Mutex::new(String::new()),
+            in_sub_agent: AtomicBool::new(false),
+        }
+    }
+
+    fn on_event(&self, e: &FlowEvent) {
+        match e {
+            FlowEvent::Text { text } => {
+                if !self.in_sub_agent.load(Ordering::Relaxed) {
+                    self.buf.lock().unwrap().push_str(text);
+                }
+            }
+            // Assistant message committed in Decide.post → its text is already
+            // in the transcript; reset the buffer for the next turn of the loop.
+            FlowEvent::ToolUse { .. } | FlowEvent::AssistantDone { .. } => {
+                self.buf.lock().unwrap().clear();
+            }
+            // Sub-agent output (task/swarm) streams through the same sink but
+            // never belongs to the main transcript.
+            FlowEvent::TaskStart { .. } | FlowEvent::SwarmStart { .. } => {
+                self.in_sub_agent.store(true, Ordering::Relaxed);
+                self.buf.lock().unwrap().clear();
+            }
+            FlowEvent::TaskEnd { .. } | FlowEvent::SwarmEnd { .. } => {
+                self.in_sub_agent.store(false, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    fn take(&self) -> String {
+        std::mem::take(&mut *self.buf.lock().unwrap())
     }
 }
 

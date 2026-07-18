@@ -348,3 +348,42 @@ async fn non_ok_response_is_an_error() {
         .unwrap_err();
     assert_eq!(err.to_string(), "zai-coding HTTP 500: boom boom");
 }
+
+/* --------------------------- cancellation ------------------------------- */
+
+/// Serve SSE response headers, then hold the body open forever (a stalled
+/// provider): the connection stays up, no bytes ever arrive.
+async fn serve_stalled() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes()).await;
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+#[tokio::test]
+async fn cancelling_the_signal_aborts_a_stalled_stream() {
+    let base = serve_stalled().await;
+    let client = AnthropicClient::new(opts(&base), "kimi-coding");
+    let token = focketcode_rs::types::CancellationToken::new();
+    let cancel = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        cancel.cancel();
+    });
+    let mut req = request(vec![Message::user_text("hi")]);
+    req.signal = Some(token);
+    let started = std::time::Instant::now();
+    let err = client.complete(&req, &|_| {}).await.unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "got: {err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "cancellation took too long"
+    );
+}
