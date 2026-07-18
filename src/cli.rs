@@ -660,7 +660,7 @@ async fn run_interactive_with_reader(
             },
         )
         .await;
-        if let Some(text) = sl_text {
+        if let Some(text) = &sl_text {
             out(&format!("\x1b[2m{text}\x1b[0m\n"));
         }
 
@@ -837,7 +837,7 @@ async fn run_interactive_with_reader(
                                         "  \x1b[35m❯ loading skill: {}\x1b[0m\n\n",
                                         skill.name
                                     ));
-                                    drive_turn(&mut harness, &text, &reader, &session_id).await;
+                                    drive_turn(&mut harness, &text, &reader, &session_id, sl_text.as_deref()).await;
                                 }
                             }
                         }
@@ -884,7 +884,7 @@ async fn run_interactive_with_reader(
 
         // Drive one agent turn.
         out("\n");
-        drive_turn(&mut harness, &input, &reader, &session_id).await;
+        drive_turn(&mut harness, &input, &reader, &session_id, sl_text.as_deref()).await;
     }
     Ok(())
 }
@@ -893,8 +893,21 @@ async fn run_interactive_with_reader(
 /// interrupts the model (context kept), and lines typed mid-turn are queued
 /// into the conversation (injected at the next model call, or processed as
 /// follow-up input after the turn). Then persist the transcript delta.
-async fn drive_turn(harness: &mut Harness, input: &str, reader: &Arc<LineReader>, session_id: &str) {
+///
+/// Layout: the status line + input row are pinned at the terminal bottom and
+/// turn output scrolls in the region above them (see `layout`).
+async fn drive_turn(
+    harness: &mut Harness,
+    input: &str,
+    reader: &Arc<LineReader>,
+    session_id: &str,
+    status: Option<&str>,
+) {
     let renderer = terminal_renderer();
+    // Clear rows occupied by the pre-turn status echo + prompt echo (they are
+    // re-drawn pinned at the bottom by `layout::enter`).
+    let clear_up = status.map(|s| s.lines().count()).unwrap_or(0) + 1;
+    let pinned = crate::layout::enter(status, clear_up);
     let outcome = {
         // Watcher lives exactly for the turn; dropped (terminal restored) here.
         let _watcher = KeyWatcher::start(
@@ -906,6 +919,9 @@ async fn drive_turn(harness: &mut Harness, input: &str, reader: &Arc<LineReader>
             .prompt(input, Arc::new(move |ev: FlowEvent| renderer.on_event(&ev)))
             .await
     };
+    if pinned {
+        crate::layout::exit();
+    }
     match outcome {
         Ok(o) => {
             if o.interrupted {

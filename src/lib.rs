@@ -12,6 +12,7 @@ pub mod config;
 pub mod flow;
 pub mod harness;
 pub mod keys;
+pub mod layout;
 pub mod llm;
 pub mod menu_history;
 pub mod model_listing;

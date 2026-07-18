@@ -4,7 +4,6 @@
 
 use crate::flow::FlowEvent;
 use crate::types::{Todo, TodoStatus};
-use std::io::Write as IoWrite;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -58,9 +57,7 @@ pub fn italic(s: &str) -> String {
 }
 
 fn stdout_write(s: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(s.as_bytes());
-    let _ = out.flush();
+    crate::layout::output(s);
 }
 
 fn term_cols() -> usize {

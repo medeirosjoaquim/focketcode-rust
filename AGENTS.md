@@ -33,7 +33,7 @@ Decide ── "tools" ──▶ RunTools ── default edge ──▶ Decide
 
 ```bash
 cargo build                      # dev build
-cargo test                       # 68 tests, all offline (scripted/canned SSE)
+cargo test                       # 79 tests, all offline (scripted/canned SSE)
 cargo run -- --provider fake     # interactive REPL, offline demo (no API key)
 cargo run -- -p "list the files" # print mode (one turn, then exit)
 cargo install --path .           # installs the `focket` binary (package stays `focketcode-rs`)
@@ -54,6 +54,7 @@ cargo install --path .           # installs the `focket` binary (package stays `
 | `src/tasks.rs` | persistent task store (`blocks`/`blocked_by`, symmetric edges) |
 | `src/harness.rs` | `Harness`: system prompt, sessions glue, hot-swap `set_model`, per-turn interrupt token, `prompt() → PromptOutcome` (context kept on abort, partial-text tap) |
 | `src/keys.rs` | mid-turn key watcher (termios): ESC/Ctrl+C cancels the turn, typed lines queue into `injections`; pause flag for sub-prompts |
+| `src/layout.rs` | **pinned bottom layout**: status + input row fixed at the terminal bottom, turn output confined to a scroll region above (DECSTBM); watcher echo routed to the input row |
 | `src/cli.rs` | args, print mode, REPL, slash commands, exit codes |
 | `src/render.rs` | markdown→ANSI, spinner, 💭 thinking, todo panel |
 | `src/providers.rs` | 5-provider registry (fake/anthropic/zai-coding/kimi-coding/minimax) |
@@ -73,7 +74,8 @@ cargo install --path .           # installs the `focket` binary (package stays `
 Tests (`tests/`): `agent.rs` (8), `hashguard.rs` (6), `tasks_store.rs` (8),
 `subagents.rs` (6), `providers_config.rs` (3), `render.rs` (7),
 `statusline.rs` (4), `wire.rs` (5, canned-SSE wire tests), `interrupt.rs` (5,
-ESC interrupt + injection), plus `request_prep.rs` (11, elision + thinking
+ESC interrupt + injection), `layout.rs` (6, pinned-layout escape sequences),
+plus `request_prep.rs` (11, elision + thinking
 strip) and `web_fetch.rs` (10, conversion + local-server fetch). Helpers in
 `tests/common/mod.rs`.
 
@@ -119,6 +121,14 @@ strip) and `web_fetch.rs` (10, conversion + local-server fetch). Helpers in
   During line editing rustyline consumes ^C as a keypress before SIGINT fires;
   the watcher's `suspend` flag keeps it from fighting rustyline / --ask /
   read_secret sub-prompts for stdin.
+- **Pinned layout**: `drive_turn` wraps each turn in `layout::enter/exit`:
+  the scroll region is confined to rows 1..H-2 (DECSTBM) while the status
+  line (H-1) and prompt/input row (H) stay pinned — streaming output never
+  pushes them off-screen. The `KeyWatcher`'s typed-char echo goes to the
+  input row via save/restore cursor sequences; every write (renderer, bash
+  stream, watcher) passes one global mutex in `layout`. Disabled on non-TTY
+  or < 8 rows. Turn end retires the pinned rows and the REPL continues
+  linearly at the true bottom.
 - **Mid-turn injection**: `keys.rs` queues typed lines into
   `FlowDeps.injections`; `Decide.prep` drains the queue into the transcript
   (user messages) before each model call. Sub-agents/swarm branches get

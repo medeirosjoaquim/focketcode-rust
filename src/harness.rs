@@ -375,10 +375,7 @@ impl Harness {
                 })),
                 max_tool_rounds: opts.max_tool_rounds,
                 stream: Some(Arc::new(|c| {
-                    use std::io::Write;
-                    let mut out = std::io::stdout().lock();
-                    let _ = out.write_all(c.as_bytes());
-                    let _ = out.flush();
+                    crate::layout::output(c);
                 })),
                 reasoning: reasoning.clone(),
                 sub_llm,

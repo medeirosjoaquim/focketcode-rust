@@ -12,7 +12,7 @@
 //!   - Only activates on a real TTY; piped stdin is left untouched.
 
 use focket_rs::CancellationToken;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -118,15 +118,9 @@ impl Drop for KeyWatcher {
     }
 }
 
-fn echo(s: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(s.as_bytes());
-    let _ = out.flush();
-}
-
 fn cancel_turn(interrupt: &Arc<Mutex<Option<CancellationToken>>>) {
     if let Some(token) = interrupt.lock().unwrap().take() {
-        echo("\x1b[2m  ⎋ esc — interrupting (context kept)\x1b[0m\r\n");
+        crate::layout::note("\x1b[2m  ⎋ esc — interrupting (context kept)\x1b[0m");
         token.cancel();
     }
 }
@@ -183,19 +177,19 @@ fn watch_loop(
                 continue;
             }
             if b == b'\r' || b == b'\n' {
-                echo("\r\n");
+                crate::layout::commit_input();
                 let committed = std::mem::take(&mut line);
                 let committed = committed.trim().to_string();
                 if !committed.is_empty() {
                     injections.lock().unwrap().push(committed.clone());
-                    echo(&format!("\x1b[2m  ↪ queued: {committed}\x1b[0m\r\n"));
+                    crate::layout::note(&format!("\x1b[2m  ↪ queued: {committed}\x1b[0m"));
                 }
                 continue;
             }
             if b == 0x7f {
                 // Backspace: erase the last char (visually + in the buffer).
                 if line.pop().is_some() {
-                    echo("\x08 \x08");
+                    crate::layout::backspace();
                 }
                 continue;
             }
@@ -207,7 +201,7 @@ fn watch_loop(
                     // Ignore other control chars (tab is fine to keep).
                     if s.chars().any(|c| !c.is_control() || c == '\t') {
                         line.push_str(&s);
-                        echo(&s);
+                        crate::layout::echo_input(&s);
                     }
                     pending.clear();
                 }
