@@ -94,6 +94,7 @@ fn fixture(cwd: &str, script: Vec<AssistantTurn>) -> Fixture {
         max_tool_rounds: 10,
         stream: None,
         reasoning: Arc::new(AtomicBool::new(false)),
+        sub_llm: None,
         spawn_sub_agent: None,
         spawn_parallel_sub_agents: None,
     });

@@ -116,6 +116,9 @@ pub struct FlowDeps {
     /// Whether the active model emits reasoning/thoughts. When false, thinking
     /// deltas are dropped rather than emitted to the renderer.
     pub reasoning: Arc<AtomicBool>,
+    /// Optional cheaper client for sub-agents (`task` / `parallel_tasks`), from
+    /// `FOCKETCODE_SUBAGENT_MODEL`. None ⇒ sub-agents use the parent's client.
+    pub sub_llm: Option<Arc<RwLock<Arc<dyn LlmClient>>>>,
     /// Spawn an isolated sub-agent (the `task` tool). Bounds recursion.
     pub spawn_sub_agent:
         Option<Arc<dyn Fn(String, SubAgentType) -> BoxFuture<'static, String> + Send + Sync>>,
@@ -181,9 +184,11 @@ impl FlowNode for Decide {
             return serde_json::to_value(turn).map_err(|e| FlowError::msg(e.to_string()));
         }
         let llm = self.deps.llm.read().unwrap().clone();
+        // Shape the wire view: thinking stripped, stale/duplicate tool results
+        // elided. The stored transcript keeps the full content.
         let req = CompleteRequest {
             system: agent.system,
-            messages: agent.messages,
+            messages: crate::request_prep::prepare_request_messages_auto(&agent.messages),
             tools: self.deps.specs.clone(),
             max_tokens: None,
             signal: self.core.signal(),
@@ -657,7 +662,11 @@ pub async fn run_sub_agent(
     agent.messages.push(Message::user_text(prompt));
 
     let sub_deps = Arc::new(FlowDeps {
-        llm: parent_deps.llm.clone(),
+        llm: parent_deps
+            .sub_llm
+            .clone()
+            .unwrap_or_else(|| parent_deps.llm.clone()),
+        sub_llm: None, // sub-agents cannot spawn further sub-agents anyway
         specs: sub_specs,
         tools: sub_tools,
         cwd: parent_deps.cwd.clone(),
@@ -721,6 +730,7 @@ impl FlowNode for SubAgentBranch {
         let buffer = self.buffer.clone();
         let branch_deps = Arc::new(FlowDeps {
             llm: self.deps.llm.clone(),
+            sub_llm: self.deps.sub_llm.clone(),
             specs: self.deps.specs.clone(),
             tools: self.deps.tools.clone(),
             cwd: self.deps.cwd.clone(),

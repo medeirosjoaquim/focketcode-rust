@@ -206,6 +206,45 @@ async fn openai_sse_tool_call_reassembly_and_request_shape() {
 /* ------------------------------ Anthropic ------------------------------ */
 
 #[tokio::test]
+async fn anthropic_provider_gets_prompt_cache_breakpoints() {
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+    );
+    let (base, rx) = serve_once("text/event-stream", sse.to_string()).await;
+    let client = AnthropicClient::new(opts(&base), "anthropic");
+    client
+        .complete(&request(vec![Message::user_text("hi")]), &|_| {})
+        .await
+        .unwrap();
+
+    let raw = rx.await.unwrap();
+    let body = body_of(&raw);
+    // system becomes a block array carrying an ephemeral breakpoint.
+    assert_eq!(
+        body["system"],
+        json!([{"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral"}}])
+    );
+    // last tool + last block of the last message carry the other breakpoints.
+    assert_eq!(
+        body["tools"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(
+        body["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+}
+
+#[tokio::test]
 async fn anthropic_sse_assembly_usage_and_headers() {
     let sse = concat!(
         "event: message_start\n",

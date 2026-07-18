@@ -17,6 +17,7 @@ pub mod model_listing;
 pub mod picker;
 pub mod providers;
 pub mod render;
+pub mod request_prep;
 pub mod sessions;
 pub mod skills;
 pub mod statusline;

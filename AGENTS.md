@@ -28,7 +28,7 @@ Decide ── "tools" ──▶ RunTools ── default edge ──▶ Decide
 
 ```bash
 cargo build                      # dev build
-cargo test                       # 44 tests, all offline (scripted/canned SSE)
+cargo test                       # 56 tests, all offline (scripted/canned SSE)
 cargo run -- --provider fake     # interactive REPL, offline demo (no API key)
 cargo run -- -p "list the files" # print mode (one turn, then exit)
 cargo install --path .           # installs the `focket` binary (package stays `focketcode-rs`)
@@ -42,6 +42,7 @@ cargo install --path .           # installs the `focket` binary (package stays `
 |---|---|---|
 | `src/types.rs` | `types.ts` | Anthropic-shape messages, `ToolDef`, `AgentShared`, `LlmClient` trait |
 | `src/flow.rs` | `flow.ts` | **focket-rs graph**: Decide/RunTools nodes, `build_agent_flow`, `run_sub_agent`, `run_parallel_sub_agents` (ForkJoin), `FlowEvent` |
+| `src/request_prep.rs` | — | **token savings**: request-time wire shaping — thinking stripped, stale + duplicate tool results elided (transcript untouched) |
 | `src/llm.rs` | `llm.ts` | `AnthropicClient` (SSE), `OpenAiCompatibleClient` (SSE), `FakeClient`, `create_client` factory |
 | `src/tools.rs` | `tools.ts` | 13 built-in tools + FNV-1a (UTF-16) file hash + output caps |
 | `src/tasks.rs` | `tasks.ts` | persistent task store (`blocks`/`blocked_by`, symmetric edges) |
@@ -60,8 +61,9 @@ cargo install --path .           # installs the `focket` binary (package stays `
 
 Tests (`tests/`) port the TS suite: `agent.rs` (7), `hashguard.rs` (6),
 `tasks_store.rs` (8), `subagents.rs` (6), `providers_config.rs` (3),
-`render.rs` (7), `statusline.rs` (4), `wire.rs` (3, canned-SSE wire tests
-replacing the TS fetch mocks). Helpers in `tests/common/mod.rs`.
+`render.rs` (7), `statusline.rs` (4), `wire.rs` (4, canned-SSE wire tests
+replacing the TS fetch mocks), plus `request_prep.rs` (11, elision + thinking
+strip). Helpers in `tests/common/mod.rs`.
 
 ## Conventions & gotchas
 
@@ -78,6 +80,18 @@ replacing the TS fetch mocks). Helpers in `tests/common/mod.rs`.
 - **Env overrides** (read lazily, like the TS): `FOCKETCODE_CONFIG_DIR`,
   `FOCKETCODE_SESSION_DIR`, `FOCKETCODE_TASKS_DIR`, `NO_COLOR`,
   `FOCKETCODE_FORCE_COLOR`, plus per-provider `*_API_KEY` vars.
+- **Token-saving knobs** (all request-time; the stored transcript is never
+  rewritten): thinking blocks are streamed to the renderer and persisted but
+  stripped from outgoing requests; tool results past the recency window (last
+  8, ≥2000 chars) and byte-identical duplicate results are elided with
+  markers. `FOCKETCODE_ELIDE_OFF` disables, `FOCKETCODE_ELIDE_KEEP_RECENT` /
+  `FOCKETCODE_ELIDE_MIN_CHARS` tune the window. `FOCKETCODE_SUBAGENT_MODEL`
+  (`provider:model`, or bare `model` for the current provider) routes
+  `task`/`parallel_tasks` sub-agents to a cheaper model. The Anthropic client
+  adds ephemeral `cache_control` breakpoints (system + last tool + last
+  block) **only for provider `anthropic`** — Anthropic-compatible endpoints
+  (kimi-coding, minimax) rely on server-side caching and keep the exact TS
+  wire shape.
 - Env-mutating tests set the *same* value from every test or serialize behind
   a lock (`std::env::set_var` is `unsafe` in edition 2024).
 - Provider catalog data (base URLs, headers, models) is copied verbatim from

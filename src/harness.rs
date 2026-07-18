@@ -217,6 +217,28 @@ impl Harness {
         let client = create_client(provider.id, &model, None).map_err(HarnessError::Llm)?;
         let reasoning = Arc::new(AtomicBool::new(reasoning_for(provider.id, &model)));
 
+        // Optional cheaper model for sub-agents: FOCKETCODE_SUBAGENT_MODEL as
+        // "provider:model" (or bare "model" on the current provider). Sub-agents
+        // start with fresh context, so they get no benefit from the parent's
+        // prompt cache anyway — routing them to a cheap model is pure savings.
+        // Invalid values fall back to the parent's client (with a warning).
+        let sub_llm = std::env::var("FOCKETCODE_SUBAGENT_MODEL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .and_then(|v| {
+                let (sub_provider, sub_model) = match v.split_once(':') {
+                    Some((p, m)) => (p.trim().to_string(), m.trim().to_string()),
+                    None => (provider.id.to_string(), v.trim().to_string()),
+                };
+                match create_client(&sub_provider, &sub_model, None) {
+                    Ok(c) => Some(Arc::new(RwLock::new(c))),
+                    Err(e) => {
+                        eprintln!("warning: FOCKETCODE_SUBAGENT_MODEL={v:?} unusable ({e}); sub-agents will use the main model");
+                        None
+                    }
+                }
+            });
+
         // The deps object is shared with the flow nodes; `llm` is read at call
         // time, so reassigning it (set_model) hot-swaps the provider/model.
         let deps = Arc::new_cyclic(|weak: &Weak<FlowDeps>| {
@@ -346,6 +368,7 @@ impl Harness {
                     let _ = out.flush();
                 })),
                 reasoning: reasoning.clone(),
+                sub_llm,
                 spawn_sub_agent: Some(spawn_sub_agent),
                 spawn_parallel_sub_agents: Some(spawn_parallel),
             }

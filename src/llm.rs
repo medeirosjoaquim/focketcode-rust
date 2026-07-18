@@ -115,6 +115,39 @@ impl AnthropicClient {
     }
 }
 
+/// Inject Anthropic ephemeral prompt-cache breakpoints into the request body:
+/// system prompt, the last tool, and the last content block of the last
+/// message. Everything up to the final breakpoint is cached server-side (~5m
+/// TTL), so consecutive agent-loop steps re-send only the fresh tail instead
+/// of the full transcript. Only applied for the real `anthropic` provider —
+/// Anthropic-compatible endpoints (kimi-coding, minimax) rely on their own
+/// server-side caching and may reject unknown fields.
+fn apply_cache_breakpoints(body: &mut Value) {
+    let ephemeral = serde_json::json!({"type": "ephemeral"});
+    if let Some(sys) = body.get("system").and_then(Value::as_str).map(str::to_string) {
+        body["system"] = serde_json::json!([{
+            "type": "text",
+            "text": sys,
+            "cache_control": ephemeral,
+        }]);
+    }
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        if let Some(last) = tools.last_mut() {
+            last["cache_control"] = ephemeral.clone();
+        }
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        if let Some(block) = messages
+            .last_mut()
+            .and_then(|m| m.get_mut("content"))
+            .and_then(Value::as_array_mut)
+            .and_then(|c| c.last_mut())
+        {
+            block["cache_control"] = ephemeral;
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl LlmClient for AnthropicClient {
     fn name(&self) -> &str {
@@ -126,7 +159,7 @@ impl LlmClient for AnthropicClient {
         req: &CompleteRequest,
         on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
     ) -> Result<AssistantTurn, LlmError> {
-        let body = json!({
+        let mut body = json!({
             "model": self.opts.model,
             "max_tokens": req.max_tokens.or(self.opts.max_tokens).unwrap_or(4096),
             "system": req.system,
@@ -134,6 +167,9 @@ impl LlmClient for AnthropicClient {
             "messages": req.messages,
             "stream": true,
         });
+        if self.name == "anthropic" {
+            apply_cache_breakpoints(&mut body);
+        }
         let url = format!("{}/v1/messages", self.opts.base_url.trim_end_matches('/'));
         let mut rb = self
             .http
