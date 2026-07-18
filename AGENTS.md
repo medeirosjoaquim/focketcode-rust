@@ -32,6 +32,8 @@ cargo test                       # 44 tests, all offline (scripted/canned SSE)
 cargo run -- --provider fake     # interactive REPL, offline demo (no API key)
 cargo run -- -p "list the files" # print mode (one turn, then exit)
 cargo install --path .           # installs the `focket` binary (package stays `focketcode-rs`)
+./install.sh                     # interactive: prompts for install dir (default ~/.local/bin),
+                                 # or `./install.sh <dir>` / `INSTALL_DIR=<dir>` non-interactive
 ```
 
 ## Layout (mirrors the TS `src/` one-to-one)

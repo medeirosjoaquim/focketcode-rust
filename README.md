@@ -12,18 +12,19 @@ parallel sub-agent swarms on a focket-rs `ForkJoin`.
 ## Install
 
 ```bash
-cargo install --path .
+./install.sh                 # asks which folder to install into (default: ~/.local/bin)
+# or: cargo install --path . # installs into ~/.cargo/bin
 ```
 
 ## Usage
 
 ```bash
-focketcode-rs                          # interactive REPL (default)
-focketcode-rs -p "list the files"      # print mode: one turn, then exit
-cat README.md | focketcode-rs -p "summarize"
-focketcode-rs --provider fake          # offline demo (no API key)
-focketcode-rs --ask                    # confirm each tool call (HITL)
-focketcode-rs --continue               # resume last session for this directory
+focket                                 # interactive REPL (default)
+focket -p "list the files"             # print mode: one turn, then exit
+cat README.md | focket -p "summarize"
+focket --provider fake                 # offline demo (no API key)
+focket --ask                           # confirm each tool call (HITL)
+focket --continue                      # resume last session for this directory
 ```
 
 Providers (pick via `/models` in the REPL; keys are stored in
