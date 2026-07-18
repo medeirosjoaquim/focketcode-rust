@@ -1,6 +1,6 @@
 //! Integration test: exercises the REAL focket-rs agent loop with a scripted
 //! client that chains MULTIPLE tool rounds (write → read → done), plus edit,
-//! grep, and the cycle-guard budget. (Port of tests/agent.test.ts.)
+//! grep, and the cycle-guard budget.
 //!
 //! This proves the Decide↔RunTools cycle, parallel tool calls, the HITL deny
 //! path, and the maxToolRounds guard — without any API key.

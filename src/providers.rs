@@ -202,8 +202,7 @@ fn live_models() -> &'static Mutex<HashMap<String, Vec<ProviderModel>>> {
     LIVE_MODELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Register a merged (static + fetched) model list for a provider — the
-/// in-place `provider.models = merged` mutation from the TS original.
+/// Register a merged (static + fetched) model list for a provider.
 pub fn register_models(provider_id: &str, models: Vec<ProviderModel>) {
     live_models()
         .lock()

@@ -1,10 +1,9 @@
-//! Tests for the features ported from free-code (Claude Code):
+//! Tests for the Claude Code-inspired features:
 //!   1. tasks.rs — the file-backed persistent task store (blocks/blockedBy).
 //!   2. partition_tool_calls — concurrency-safe batching in RunTools.
 //!   3. The todo tool's verification nudge.
 //!   4. The task_create/update/list/get tool wrappers (validation, errors).
 //!   5. The task tool's sub-agent availability plumbing.
-//! (Port of tests/tasks.test.ts.)
 
 mod common;
 use common::*;

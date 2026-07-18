@@ -1,6 +1,6 @@
 //! Wire-level tests for the two real LLM clients, against canned SSE streams
-//! served by a one-shot local HTTP server (the Rust analogue of the TS tests'
-//! mocked fetch): verifies request shape, SSE parsing, tool-call reassembly,
+//! served by a one-shot local HTTP server: verifies request shape, SSE
+//! parsing, tool-call reassembly,
 //! usage capture, and the Anthropic↔OpenAI message translation.
 
 use focketcode_rs::llm::{AnthropicClient, ClientOpts, OpenAiCompatibleClient};

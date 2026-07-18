@@ -1,5 +1,5 @@
-//! focketcode-rs — a minimal agentic coding harness (Rust port of the
-//! TypeScript `focketcode`) built on the `focket-rs` node-graph engine.
+//! focketcode-rs — a minimal agentic coding harness built on the `focket-rs`
+//! node-graph engine.
 //!
 //! The agent loop is a two-node cycle (`Decide` ⇄ `RunTools`) expressed as a
 //! focket-rs `Flow`; parallel sub-agent swarms run on a focket-rs `ForkJoin`.
@@ -25,5 +25,6 @@ pub mod tasks;
 pub mod tools;
 pub mod types;
 pub mod version;
+pub mod web;
 
 pub use harness::Harness;

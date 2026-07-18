@@ -1168,6 +1168,35 @@ fn task_get_tool() -> ToolDef {
     )
 }
 
+/* ------------------------------ web_fetch ------------------------------- */
+
+fn web_fetch_tool() -> ToolDef {
+    tool(
+        "web_fetch",
+        "Fetch a web page and return its main content as markdown. Boilerplate \
+         (nav, ads, scripts, footers) is stripped to save context; the result \
+         is truncated to ~50KB. Use for reading docs, articles, and issues. \
+         Non-HTML text payloads (plain text/JSON/XML) are returned raw.",
+        json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "The http(s) URL to fetch."}
+            },
+            "required": ["url"]
+        }),
+        true,
+        |args, _ctx| {
+            Box::pin(async move {
+                let url = str_arg(&args, "url").unwrap_or_default();
+                if url.is_empty() {
+                    return Err("missing required argument: url".to_string());
+                }
+                crate::web::fetch_and_convert(&url).await
+            })
+        },
+    )
+}
+
 /* ------------------------------ default set ------------------------------ */
 
 /// The default tool set, in pi's order.
@@ -1186,5 +1215,6 @@ pub fn default_tools() -> Vec<ToolDef> {
         task_update_tool(),
         task_list_tool(),
         task_get_tool(),
+        web_fetch_tool(),
     ]
 }

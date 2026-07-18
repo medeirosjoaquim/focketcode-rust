@@ -1,7 +1,6 @@
 //! Tests for the hash-guarded edit feature (minimal port of oh-my-pi hashline's
 //! snapshot tag): `read` reports a 4-hex content hash, `edit` verifies it before
 //! applying and refuses stale anchors naming the CURRENT hash.
-//! (Port of tests/hashguard.test.ts.)
 
 mod common;
 use common::*;

@@ -39,7 +39,7 @@ pub fn project_dir(cwd: &str) -> PathBuf {
 pub fn new_session_id() -> String {
     use rand::Rng;
     let mut rng = rand::rng();
-    // First 8 hex chars of a UUID v4 (same shape as the TS original).
+    // First 8 hex chars of a UUID v4.
     let bytes: [u8; 16] = rng.random();
     let mut b = bytes;
     b[6] = (b[6] & 0x0f) | 0x40; // version 4

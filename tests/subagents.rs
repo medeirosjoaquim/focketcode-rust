@@ -1,4 +1,4 @@
-//! Sub-agent tests (port of the preset + swarm parts of tests/tasks.test.ts):
+//! Sub-agent tests:
 //!   - explore preset = read-only allowlist [read, ls, grep] + READ-ONLY prompt
 //!   - general preset = full tools minus delegation (task/parallel_tasks)
 //!   - run_sub_agent returns the final assistant text over a fresh transcript

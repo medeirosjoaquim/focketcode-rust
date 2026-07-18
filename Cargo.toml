@@ -2,7 +2,7 @@
 name = "focketcode-rs"
 version = "1.0.6"
 edition = "2024"
-description = "A minimal agentic coding harness (Rust port of focketcode) built on the focket-rs node-graph engine."
+description = "A minimal agentic coding harness built on the focket-rs node-graph engine."
 license = "ISC"
 
 [lib]
@@ -31,6 +31,10 @@ rpassword = "7"
 terminal_size = "0.4"
 libc = "0.2"
 chrono = "0.4"
+# web_fetch: main-content extraction (Mozilla readability port) + HTML→markdown.
+readability = "0.3"
+html2md = "0.2"
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"

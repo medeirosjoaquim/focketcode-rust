@@ -1,7 +1,6 @@
 # focketcode-rs
 
-A minimal agentic coding harness for the terminal — the Rust port of
-[focketcode](https://github.com/medeirosjoaquim/focketcode) — built on the
+A minimal agentic coding harness for the terminal, built on the
 [`focket-rs`](https://crates.io/crates/focket-rs) node-graph engine.
 
 The "model ↔ tools" loop of a coding agent (à la pi.dev) expressed as a
@@ -58,11 +57,10 @@ task_create task_update task_list task_get` — including hash-guarded edits
 
 ```bash
 cargo build
-cargo test          # 44 offline tests (scripted clients + canned SSE)
+cargo test          # 66 offline tests (scripted clients + canned SSE)
 ```
 
-See [AGENTS.md](AGENTS.md) for the module map, porting conventions, and the
-(intentional) scope cuts vs the TypeScript original.
+See [AGENTS.md](AGENTS.md) for the module map and development conventions.
 
 ## License
 

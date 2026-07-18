@@ -13,7 +13,7 @@ pub struct PickerResult {
     pub model: String,
 }
 
-/* ANSI helpers (local, like the TS picker). */
+/* ANSI helpers (local). */
 fn b(s: &str) -> String {
     format!("\x1b[1m{s}\x1b[0m")
 }

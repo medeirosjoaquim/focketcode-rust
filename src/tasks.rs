@@ -217,7 +217,7 @@ pub fn update_task(cwd: &str, id: u64, patch: TaskPatch) -> Result<Task, String>
             .unwrap_or_else(|| format!("#{tid}"))
     };
 
-    // Blocked-claim rejection (ported): a task can't go in_progress while any
+    // Blocked-claim rejection: a task can't go in_progress while any
     // blocker is incomplete.
     if patch.status == Some(TaskStatus::InProgress) {
         let blockers: Vec<u64> = list.tasks[idx]

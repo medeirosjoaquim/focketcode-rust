@@ -1,5 +1,5 @@
-//! Tests for the provider registry + credential storage (port of
-//! tests/providers.test.ts). Env-dependent assertions live in ONE test
+//! Tests for the provider registry + credential storage.
+//! Env-dependent assertions live in ONE test
 //! function so they can't race each other (env is process-global).
 
 use focketcode_rs::config;
@@ -94,11 +94,11 @@ fn keys_defaults_and_factory() {
     // Factory routing: anthropic-protocol provider with a key → ok, named by id.
     let client = create_client("kimi-coding", "k3", None).unwrap();
     assert_eq!(client.name(), "kimi-coding");
-    // Unknown provider → error with the TS message.
+    // Unknown provider → error with the expected message.
     let err = create_client("nope", "m", None).err().unwrap();
     assert!(matches!(err, LlmError::UnknownProvider(_)));
     assert_eq!(err.to_string(), "Unknown provider: nope");
-    // Missing key → MissingKey error with the TS message.
+    // Missing key → MissingKey error with the expected message.
     let err = create_client("anthropic", "claude-3-5-sonnet-latest", None)
         .err()
         .unwrap();

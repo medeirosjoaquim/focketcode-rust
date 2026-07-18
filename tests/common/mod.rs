@@ -1,5 +1,4 @@
-//! Shared test helpers: a scripted LLM client + flow wiring (mirrors the TS
-//! tests' ScriptedClient + depsFor).
+//! Shared test helpers: a scripted LLM client + flow wiring.
 #![allow(dead_code)]
 
 use focketcode_rs::flow::{FlowDeps, build_agent_flow};
@@ -142,8 +141,8 @@ pub async fn run_flow(deps: &Arc<FlowDeps>, agent: &AgentShared) -> AgentShared 
     serde_json::from_value(shared).unwrap()
 }
 
-/// The content string of the first block of the last user message (the TS
-/// tests' canonical tool-result probe).
+/// The content string of the first block of the last user message (the
+/// canonical tool-result probe).
 pub fn last_tool_result(agent: &AgentShared) -> String {
     let msg = agent
         .messages

@@ -1,5 +1,5 @@
-//! Tests for the terminal renderer's pure functions (port of the testable
-//! parts of tests/render.test.ts): inline markdown, the MarkdownStream state
+//! Tests for the terminal renderer's pure functions: inline markdown, the
+//! MarkdownStream state
 //! machine, wrapping, result bodies, tool categories.
 
 use focketcode_rs::render::{

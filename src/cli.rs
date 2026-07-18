@@ -323,7 +323,7 @@ fn resolve_slash_command(input: &str, skills: &[crate::skills::Skill]) -> Option
 /* ------------------------------ line input ------------------------------- */
 
 /// Shared line-input seam for the REPL, --ask confirm, and the /models picker
-/// (mirrors the TS readline line queue: one source, never a double-read).
+/// (one source, never a double-read).
 struct LineReader {
     rl: Arc<Mutex<rustyline::DefaultEditor>>,
 }
@@ -432,8 +432,7 @@ async fn pick_session(cwd: &str, reader: &LineReader) -> Option<String> {
     Some(sessions[n - 1].id.clone())
 }
 
-/// A simple line-based `/` command menu (the TS raw-mode dropdown's non-TTY
-/// fallback path). Shows builtins + skills, recents first.
+/// A simple line-based `/` command menu. Shows builtins + skills, recents first.
 async fn run_command_menu(reader: &LineReader, skills: &[crate::skills::Skill]) -> Option<String> {
     struct Entry {
         label: String,

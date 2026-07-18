@@ -1,4 +1,4 @@
-//! Tests for the status line (port of tests/statusline.test.ts): JSON input
+//! Tests for the status line: JSON input
 //! shape + usage math, the built-in default line, the command runner contract,
 //! and the off/unset/empty/default matrix.
 
