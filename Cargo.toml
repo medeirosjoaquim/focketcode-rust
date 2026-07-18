@@ -10,7 +10,7 @@ name = "focketcode_rs"
 path = "src/lib.rs"
 
 [[bin]]
-name = "focketcode-rs"
+name = "focket"
 path = "src/main.rs"
 
 [dependencies]

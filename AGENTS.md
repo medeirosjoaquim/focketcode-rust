@@ -31,7 +31,7 @@ cargo build                      # dev build
 cargo test                       # 44 tests, all offline (scripted/canned SSE)
 cargo run -- --provider fake     # interactive REPL, offline demo (no API key)
 cargo run -- -p "list the files" # print mode (one turn, then exit)
-cargo install --path .           # installs the `focketcode-rs` binary
+cargo install --path .           # installs the `focket` binary (package stays `focketcode-rs`)
 ```
 
 ## Layout (mirrors the TS `src/` one-to-one)

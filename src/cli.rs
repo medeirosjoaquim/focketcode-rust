@@ -1,12 +1,12 @@
 //! focketcode CLI — interactive REPL + print mode.
 //!
 //! ```text
-//!   focketcode-rs                          # interactive (default)
-//!   focketcode-rs -p "list the files"      # print mode (one turn, then exit)
-//!   cat README.md | focketcode-rs -p "summarize"
-//!   focketcode-rs --provider fake          # offline (no API key) demo
-//!   focketcode-rs --ask                    # confirm each tool call (HITL)
-//!   focketcode-rs --continue               # resume last session
+//!   focket                                 # interactive (default)
+//!   focket -p "list the files"             # print mode (one turn, then exit)
+//!   cat README.md | focket -p "summarize"
+//!   focket --provider fake                 # offline (no API key) demo
+//!   focket --ask                           # confirm each tool call (HITL)
+//!   focket --continue                      # resume last session
 //! ```
 
 use crate::config::{get_config_path, get_status_line, has_key, load_config, set_status_line};
