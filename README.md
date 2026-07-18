@@ -9,6 +9,14 @@ two-node cyclic graph: **Decide** (one LLM turn) ⇄ **RunTools** (partitioned,
 concurrency-aware tool execution), with sub-agents as isolated sub-flows and
 parallel sub-agent swarms on a focket-rs `ForkJoin`.
 
+<p align="center">
+  <img src="demo/focketcode.gif" width="820" alt="focketcode screencast: the offline fake provider listing files and reading notes.md through the real tool loop">
+</p>
+
+The screencast runs fully offline (`--provider fake`) — it exercises the real
+Decide ⇄ RunTools loop and the built-in tools (`ls`, `read`) without any API
+key. See [`demo/`](demo/) to regenerate it.
+
 ## Install
 
 ```bash
