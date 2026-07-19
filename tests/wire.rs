@@ -74,6 +74,7 @@ fn opts(base_url: &str) -> ClientOpts {
         auth_scheme: AuthScheme::Bearer,
         headers: vec![],
         max_tokens: None,
+        disable_thinking: false,
     }
 }
 
@@ -271,6 +272,7 @@ async fn anthropic_sse_assembly_usage_and_headers() {
     o.api_key = "sk-ant".into();
     o.auth_scheme = AuthScheme::XApiKey;
     o.headers = vec![("User-Agent".into(), "KimiCLI/1.5".into())];
+    o.disable_thinking = true;
     let client = AnthropicClient::new(o, "kimi-coding");
 
     let deltas = std::sync::Mutex::new(Vec::<String>::new());
@@ -318,6 +320,7 @@ async fn anthropic_sse_assembly_usage_and_headers() {
     assert_eq!(body["system"], "SYS");
     assert_eq!(body["stream"], true);
     assert_eq!(body["max_tokens"], 4096);
+    assert_eq!(body["thinking"], json!({"type": "disabled"}));
     assert_eq!(body["tools"][0]["name"], "read");
     assert_eq!(body["messages"][0]["role"], "user");
 }

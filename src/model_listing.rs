@@ -233,6 +233,7 @@ fn merge_models(provider: &ProviderDef, fetched: Vec<(String, String)>) -> Vec<P
             context_window: None,
             max_tokens: None,
             reasoning: false,
+            disable_thinking: false,
         })
         .collect();
     extras.sort_by(|a, b| a.id.cmp(&b.id));

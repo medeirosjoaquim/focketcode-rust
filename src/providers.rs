@@ -30,6 +30,10 @@ pub struct ProviderModel {
     pub max_tokens: Option<u64>,
     /// Whether this model emits reasoning/thinking blocks.
     pub reasoning: bool,
+    /// Send `"thinking": {"type": "disabled"}` on the wire (Anthropic-protocol
+    /// providers only) to turn off a model's reasoning that would otherwise
+    /// default on.
+    pub disable_thinking: bool,
 }
 
 impl ProviderModel {
@@ -40,6 +44,7 @@ impl ProviderModel {
             context_window: None,
             max_tokens: None,
             reasoning: false,
+            disable_thinking: false,
         }
     }
     fn ctx(mut self, context_window: u64) -> Self {
@@ -52,6 +57,10 @@ impl ProviderModel {
     }
     fn reasoning(mut self) -> Self {
         self.reasoning = true;
+        self
+    }
+    fn disable_thinking(mut self) -> Self {
+        self.disable_thinking = true;
         self
     }
 }
@@ -140,8 +149,15 @@ fn build_providers() -> Vec<ProviderDef> {
             // reference harness model catalog). Folded into every request.
             headers: &[("User-Agent", "KimiCLI/1.5")],
             models: vec![
-                // K3: 1M-token context, streams `thinking` blocks (always-on).
-                ProviderModel::new("k3", "Kimi K3").ctx(1048576).reasoning(),
+                // K3: 1M-token context. Thinking defaults on, but the endpoint
+                // honors `"thinking": {"type": "disabled"}` (confirmed via
+                // dojo/kimi-sandbox/reasoning-bench.js), so turn it off rather
+                // than budget around it — a request-time reasoning tax coding
+                // turns don't need.
+                ProviderModel::new("k3", "Kimi K3")
+                    .ctx(1048576)
+                    .max(32768)
+                    .disable_thinking(),
                 ProviderModel::new("k2p7", "Kimi K2.7 Code")
                     .ctx(262144)
                     .max(32768),

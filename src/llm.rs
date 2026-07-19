@@ -12,7 +12,7 @@
 //! from a provider profile.
 
 use crate::config::resolve_key;
-use crate::providers::{AuthScheme, Protocol, ProviderDef, get_provider};
+use crate::providers::{AuthScheme, Protocol, ProviderDef, find_model, get_provider};
 use crate::types::{
     AssistantTurn, CompleteRequest, ContentBlock, LlmClient, Message, StreamDelta, TokenUsage,
 };
@@ -71,6 +71,8 @@ pub struct ClientOpts {
     pub headers: Vec<(String, String)>,
     /// Max output tokens per turn.
     pub max_tokens: Option<u64>,
+    /// Send `"thinking": {"type": "disabled"}` (Anthropic-protocol only).
+    pub disable_thinking: bool,
 }
 
 /// Parse a `text/event-stream` byte stream, invoking `on_data(json_str)` for
@@ -194,6 +196,9 @@ impl LlmClient for AnthropicClient {
             "messages": req.messages,
             "stream": true,
         });
+        if self.opts.disable_thinking {
+            body["thinking"] = json!({"type": "disabled"});
+        }
         if self.name == "anthropic" {
             apply_cache_breakpoints(&mut body);
         }
@@ -916,7 +921,12 @@ pub fn create_client(
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
-        max_tokens: None,
+        // The catalog's per-model cap (`.max(...)` in providers.rs), if any —
+        // otherwise every request silently fell back to the 4096-token default
+        // below, starving reasoning models (whose thinking eats the same
+        // budget) of room to ever reach text/tool_use output.
+        max_tokens: find_model(provider, model).and_then(|m| m.max_tokens),
+        disable_thinking: find_model(provider, model).is_some_and(|m| m.disable_thinking),
     };
 
     Ok(match provider.protocol {

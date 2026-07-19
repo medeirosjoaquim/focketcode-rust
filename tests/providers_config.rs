@@ -21,10 +21,12 @@ fn registry_contents() {
     assert_eq!(kimi.api_key_env, "KIMI_API_KEY");
     // Kimi's required User-Agent header.
     assert_eq!(kimi.headers, &[("User-Agent", "KimiCLI/1.5")]);
-    // K3: 1M context, reasoning.
+    // K3: 1M context; thinking is disabled on the wire rather than budgeted for.
     let k3 = find_model(kimi, "k3").unwrap();
     assert_eq!(k3.context_window, Some(1048576));
-    assert!(k3.reasoning);
+    assert_eq!(k3.max_tokens, Some(32768));
+    assert!(k3.disable_thinking);
+    assert!(!k3.reasoning);
 
     let zai = get_provider("zai-coding").unwrap();
     assert_eq!(zai.protocol, Protocol::OpenAi);
