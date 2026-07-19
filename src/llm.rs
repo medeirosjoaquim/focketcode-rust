@@ -517,7 +517,7 @@ impl LlmClient for OpenAiCompatibleClient {
                 })
             })
             .collect();
-        let body = json!({
+        let mut body = json!({
             "model": self.opts.model,
             "messages": to_openai_messages(&req.system, &req.messages),
             "tools": tools,
@@ -527,6 +527,14 @@ impl LlmClient for OpenAiCompatibleClient {
             // Ask the endpoint to include token usage in the final stream chunk.
             "stream_options": {"include_usage": true},
         });
+        // Turn off model reasoning where it's a liability: GLM's chain-of-thought
+        // shares the `max_tokens` budget and can run for minutes, starving (or
+        // fully consuming) the output budget so the turn ends with no content.
+        // Zhipu accepts `thinking: {type: disabled}` on the OpenAI-compatible
+        // endpoint. See `providers::disable_thinking`.
+        if self.opts.disable_thinking {
+            body["thinking"] = json!({"type": "disabled"});
+        }
         let url = format!(
             "{}/chat/completions",
             self.opts.base_url.trim_end_matches('/')
@@ -606,6 +614,21 @@ impl LlmClient for OpenAiCompatibleClient {
                 return;
             };
             let delta = choice.get("delta").cloned().unwrap_or(json!({}));
+            // Reasoning models (e.g. GLM) stream their chain-of-thought in
+            // `reasoning_content` (some proxies use `reasoning`) BEFORE any
+            // `content`. Surface it as a Thinking delta so a long reasoning
+            // phase shows progress instead of looking like a hang. (flow only
+            // forwards these when the model is flagged `reasoning`.)
+            if let Some(rc) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                on_delta(StreamDelta::Thinking {
+                    text: rc.to_string(),
+                });
+            }
             if let Some(content) = delta.get("content").and_then(Value::as_str) {
                 if !content.is_empty() {
                     text_parts.push(content.to_string());

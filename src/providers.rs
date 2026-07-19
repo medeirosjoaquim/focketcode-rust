@@ -123,19 +123,28 @@ fn build_providers() -> Vec<ProviderDef> {
             api_key_env: "ZAI_CODING_CN_API_KEY",
             auth_scheme: AuthScheme::Bearer,
             headers: &[],
+            // GLM's chain-of-thought shares the `max_tokens` output budget and
+            // runs for minutes on complex tasks, starving the actual answer
+            // (turns end with no content). Disable it (Zhipu honors
+            // `thinking: {type: disabled}`) so these coding models emit code
+            // directly — reasoning then costs no budget and never enters context.
             models: vec![
                 ProviderModel::new("glm-4.7", "GLM-4.7")
                     .ctx(204800)
-                    .max(131072),
+                    .max(131072)
+                    .disable_thinking(),
                 ProviderModel::new("glm-5.1", "GLM-5.1")
                     .ctx(200000)
-                    .max(131072),
+                    .max(131072)
+                    .disable_thinking(),
                 ProviderModel::new("glm-5.2", "GLM-5.2")
                     .ctx(1000000)
-                    .max(131072),
+                    .max(131072)
+                    .disable_thinking(),
                 ProviderModel::new("glm-4.5-air", "GLM-4.5 Air")
                     .ctx(131072)
-                    .max(98304),
+                    .max(98304)
+                    .disable_thinking(),
             ],
         },
         ProviderDef {

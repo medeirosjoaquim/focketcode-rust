@@ -202,6 +202,52 @@ async fn openai_sse_tool_call_reassembly_and_request_shape() {
         json!({"role": "tool", "tool_call_id": "t1", "content": "out"})
     );
     assert_eq!(msgs[3], json!({"role": "user", "content": "next"}));
+    // Thinking is not disabled by default (opts.disable_thinking = false).
+    assert!(body.get("thinking").is_none(), "got: {body}");
+}
+
+#[tokio::test]
+async fn openai_reasoning_content_streams_as_thinking_and_is_not_stored() {
+    // GLM-style stream: reasoning_content chunks precede the real content.
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"think \"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hard\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base, rx) = serve_once("text/event-stream", sse.to_string()).await;
+    let mut o = opts(&base);
+    o.disable_thinking = true;
+    let client = OpenAiCompatibleClient::new(o, "zai-coding");
+
+    let think = std::sync::Mutex::new(String::new());
+    let turn = client
+        .complete(&request(vec![Message::user_text("hi")]), &|d| {
+            if let StreamDelta::Thinking { text } = d {
+                think.lock().unwrap().push_str(&text);
+            }
+        })
+        .await
+        .unwrap();
+
+    // Reasoning surfaced live as Thinking deltas...
+    assert_eq!(think.lock().unwrap().as_str(), "think hard");
+    // ...but is NOT stored in the turn (no Thinking block, only the answer).
+    assert_eq!(turn.content.len(), 1);
+    assert_eq!(turn.content[0].as_text().unwrap(), "answer");
+    assert!(
+        !turn
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Thinking { .. })),
+        "reasoning must not enter the stored transcript"
+    );
+
+    // Request carried the thinking-disabled switch.
+    let raw = rx.await.unwrap();
+    let body = body_of(&raw);
+    assert_eq!(body["thinking"], json!({"type": "disabled"}));
 }
 
 /* ------------------------------ Anthropic ------------------------------ */
