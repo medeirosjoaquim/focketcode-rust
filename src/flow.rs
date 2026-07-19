@@ -225,19 +225,36 @@ impl FlowNode for Decide {
             signal: self.core.signal(),
         };
         let emit = self.deps.emit.clone();
+        let flush_emit = self.deps.emit.clone();
         let reasoning = self.deps.reasoning.load(Ordering::Relaxed);
         // Set once anything (text, thinking, tool start) has streamed: a retry
         // past that point would double-print output and double-tap tokens, so
         // transient retries below only fire on a clean pre-stream failure.
         let streamed = Arc::new(AtomicBool::new(false));
         let streamed_flag = streamed.clone();
-        let on_delta = move |d: StreamDelta| {
-            streamed_flag.store(true, Ordering::Relaxed);
-            match d {
-                StreamDelta::Text { text } => emit(FlowEvent::Text { text }),
-                // Forward thoughts only when the active model is known to reason.
-                StreamDelta::Thinking { text } if reasoning => emit(FlowEvent::Thinking { text }),
-                _ => {}
+        // Strip the completion marker from the LIVE stream (it stays in the
+        // stored turn for the harness's continuation check). Held across deltas
+        // so a marker split over chunks never flashes.
+        let stripper = Arc::new(std::sync::Mutex::new(
+            crate::continuation::MarkerStripper::new(),
+        ));
+        let on_delta = {
+            let stripper = stripper.clone();
+            move |d: StreamDelta| {
+                streamed_flag.store(true, Ordering::Relaxed);
+                match d {
+                    StreamDelta::Text { text } => {
+                        let shown = stripper.lock().unwrap().push(&text);
+                        if !shown.is_empty() {
+                            emit(FlowEvent::Text { text: shown });
+                        }
+                    }
+                    // Forward thoughts only when the active model is known to reason.
+                    StreamDelta::Thinking { text } if reasoning => {
+                        emit(FlowEvent::Thinking { text })
+                    }
+                    _ => {}
+                }
             }
         };
         // Bounded retry on transient provider failures (rate limits, overload,
@@ -266,6 +283,12 @@ impl FlowNode for Decide {
                 }
             }
         };
+        // Emit any text the stripper held back waiting to see if it was the
+        // marker (with a trailing marker removed).
+        let tail = stripper.lock().unwrap().finish();
+        if !tail.is_empty() {
+            flush_emit(FlowEvent::Text { text: tail });
+        }
         serde_json::to_value(turn).map_err(|e| FlowError::msg(e.to_string()))
     }
 
@@ -283,10 +306,18 @@ impl FlowNode for Decide {
             .messages
             .push(Message::assistant(turn.content.clone()));
         agent.last_turn = Some(turn.clone());
-        // Accumulate per-turn token usage into the session totals.
+        // Accumulate cumulative totals (for cost); record the current context
+        // occupancy as the LAST request's prompt size (input + cached, which
+        // all count toward the window) — NOT a running sum.
         if let Some(u) = &turn.usage {
             agent.usage.input_tokens += u.input_tokens;
             agent.usage.output_tokens += u.output_tokens;
+            let prompt = u.input_tokens
+                + u.cache_read_input_tokens.unwrap_or(0)
+                + u.cache_creation_input_tokens.unwrap_or(0);
+            if prompt > 0 {
+                agent.usage.context_tokens = prompt;
+            }
         }
 
         let tool_uses: Vec<&ContentBlock> = turn

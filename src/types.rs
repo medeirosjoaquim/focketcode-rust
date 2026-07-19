@@ -251,11 +251,17 @@ pub struct PendingToolCall {
     pub input: Value,
 }
 
-/// Cumulative session token usage.
+/// Session token usage. `input_tokens`/`output_tokens` are cumulative across
+/// the whole session (for cost); `context_tokens` is the prompt size of the
+/// MOST RECENT request — the actual context-window occupancy for the gauge
+/// (cumulative input would balloon, since every tool round re-sends the
+/// transcript).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub context_tokens: u64,
 }
 
 /// The `shared` object threaded through the focket-rs flow for ONE user turn.

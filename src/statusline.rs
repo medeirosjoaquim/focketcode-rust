@@ -48,8 +48,12 @@ pub struct StatusLineWorkspace {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct StatusLineContextWindow {
+    /// Cumulative session input tokens (cost), NOT window occupancy.
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
+    /// The most recent request's prompt size — actual window occupancy. Prefer
+    /// this over `total_input_tokens` for a "how full is the context" display.
+    pub context_tokens: u64,
     pub context_window_size: Option<u64>,
     pub used_percentage: Option<u64>,
     pub remaining_percentage: Option<u64>,
@@ -109,8 +113,13 @@ fn git_branch_at(cwd: &str) -> Option<String> {
 /// Build the JSON context object for a status-line command.
 pub fn build_status_line_input(ctx: &StatusLineCtx) -> StatusLineInput {
     let size = ctx.context_window;
+    // Fullness = the most recent request's prompt size (current window
+    // occupancy), not the cumulative session input (which sums every re-sent
+    // transcript and would fill the bar far too fast).
     let used_pct = match size {
-        Some(s) if s > 0 => Some(((ctx.usage.input_tokens as f64 / s as f64) * 100.0).min(100.0)),
+        Some(s) if s > 0 => {
+            Some(((ctx.usage.context_tokens as f64 / s as f64) * 100.0).min(100.0))
+        }
         _ => None,
     };
     StatusLineInput {
@@ -131,6 +140,7 @@ pub fn build_status_line_input(ctx: &StatusLineCtx) -> StatusLineInput {
         context_window: StatusLineContextWindow {
             total_input_tokens: ctx.usage.input_tokens,
             total_output_tokens: ctx.usage.output_tokens,
+            context_tokens: ctx.usage.context_tokens,
             context_window_size: size,
             used_percentage: used_pct.map(|p| p.round() as u64),
             remaining_percentage: used_pct.map(|p| (100.0 - p).round() as u64),

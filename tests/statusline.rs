@@ -16,8 +16,11 @@ fn ctx(cwd: &str) -> StatusLineCtx {
         cwd: cwd.into(),
         session_id: "abc123".into(),
         usage: Usage {
-            input_tokens: 25,
+            // Cumulative input (cost) is large; the current window occupancy
+            // is only 25 — the gauge must use the latter.
+            input_tokens: 250,
             output_tokens: 7,
+            context_tokens: 25,
         },
         context_window: Some(100),
     }
@@ -42,9 +45,11 @@ fn input_json_shape_and_usage_math() {
         json["workspace"]["git_branch"].is_null(),
         "temp dir is no repo"
     );
-    assert_eq!(json["context_window"]["total_input_tokens"], 25);
+    assert_eq!(json["context_window"]["total_input_tokens"], 250);
     assert_eq!(json["context_window"]["total_output_tokens"], 7);
+    assert_eq!(json["context_window"]["context_tokens"], 25);
     assert_eq!(json["context_window"]["context_window_size"], 100);
+    // Gauge is occupancy (25/100), NOT cumulative input (250/100).
     assert_eq!(json["context_window"]["used_percentage"], 25);
     assert_eq!(json["context_window"]["remaining_percentage"], 75);
     assert!(json["version"].as_str().unwrap().contains('.'));
