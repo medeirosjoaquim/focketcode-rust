@@ -33,7 +33,7 @@ Decide ── "tools" ──▶ RunTools ── default edge ──▶ Decide
 
 ```bash
 cargo build                      # dev build
-cargo test                       # 79 tests, all offline (scripted/canned SSE)
+cargo test                       # 108 tests, all offline (scripted/canned SSE)
 cargo run -- --provider fake     # interactive REPL, offline demo (no API key)
 cargo run -- -p "list the files" # print mode (one turn, then exit)
 cargo install --path .           # installs the `focket` binary (package stays `focketcode-rs`)
@@ -48,6 +48,7 @@ cargo install --path .           # installs the `focket` binary (package stays `
 | `src/types.rs` | Anthropic-shape messages, `ToolDef`, `AgentShared`, `LlmClient` trait |
 | `src/flow.rs` | **focket-rs graph**: Decide/RunTools nodes, `build_agent_flow`, `run_sub_agent`, `run_parallel_sub_agents` (ForkJoin), `FlowEvent` |
 | `src/request_prep.rs` | **token savings**: request-time wire shaping — thinking stripped, stale + duplicate tool results elided (transcript untouched) |
+| `src/recovery.rs` | **error recovery**: classifies provider errors (transient / context-overflow / fatal); overflow trims the oldest transcript turns (task + tail kept, tool pairs intact) |
 | `src/web.rs` | `web_fetch` backend: fetch → readability main-content extraction → markdown (script/style stripped, 3MB download cap, 50KB output cap) |
 | `src/llm.rs` | `AnthropicClient` (SSE), `OpenAiCompatibleClient` (SSE), `FakeClient`, `create_client` factory |
 | `src/tools.rs` | 14 built-in tools + FNV-1a (UTF-16) file hash + output caps |
@@ -61,22 +62,39 @@ cargo install --path .           # installs the `focket` binary (package stays `
 | `src/config.rs` | `~/.focketcode/config.json` (0600), key resolution |
 | `src/sessions.rs` | JSONL transcripts under `~/.focketcode/projects/<enc-cwd>/` |
 | `src/skills.rs` | SKILL.md discovery (user + project up to git root) |
+| `src/slash_menu.rs` | **live `/` dropdown**: opens on a leading `/`, filters per keystroke (exact > prefix > substring > description), arrows wrap, tab inserts, enter runs, esc dismisses; MRU-first on bare `/` |
 | `src/statusline.rs` | status line: JSON-stdin shell command + builtin default |
 | `src/model_listing.rs` | live `/models` fetch + merge + 60s cache |
 | `src/picker.rs` | `/models` provider+model picker, API-key prompt |
 | `src/menu_history.rs` | MRU slash commands |
 | `src/version.rs` | `VERSION` = crate version |
 
-- The `/` command menu is a simple numbered line-based menu (type `/` +
-  Enter); slash commands work identically typed out, including mid-sentence
-  `/skill:name` resolution. The REPL uses `rustyline` (editing + history).
+- Typing `/` at the prompt opens the **live slash menu** (`slash_menu.rs`):
+  the candidate list renders under the input and filters on every keystroke
+  (case-insensitive tiers: exact > token-prefix > token-substring >
+  description-substring; bare `/` lists everything, MRU first via
+  `menu_history`). ↑/↓ (or ^P/^N) navigate with wrap-around, **tab** inserts
+  the command with a trailing space (args mode, handed to rustyline),
+  **enter** submits the highlighted command, **esc** dismisses (text kept),
+  space closes the menu and keeps editing. Ranking/window/width helpers are
+  pure (`rank_items`, `window_start`, `visible_width`) — tested in
+  `tests/slash_menu.rs`. Mid-sentence `/`-tokens still Tab-complete via the
+  rustyline helper (`cli::slash_completions`, `tests/completion.rs`).
+  Non-TTY stdin bypasses the menu: the legacy numbered line menu
+  (`run_command_menu`) still serves pipes. Raw-mode input uses libc::read on
+  fd 0 — NOT StdinLock, whose BufReader reads ahead and would break the
+  bare-Esc-vs-arrow poll disambiguation. The REPL uses `rustyline` (editing
+  + history).
 
 Tests (`tests/`): `agent.rs` (8), `hashguard.rs` (6), `tasks_store.rs` (8),
 `subagents.rs` (6), `providers_config.rs` (3), `render.rs` (7),
 `statusline.rs` (4), `wire.rs` (5, canned-SSE wire tests), `interrupt.rs` (5,
 ESC interrupt + injection), `layout.rs` (6, pinned-layout escape sequences),
 plus `request_prep.rs` (11, elision + thinking
-strip) and `web_fetch.rs` (10, conversion + local-server fetch). Helpers in
+strip), `web_fetch.rs` (10, conversion + local-server fetch) and
+`recovery.rs` (13, error classification + overflow trim + retry + cancel
+threading), `completion.rs` (7, slash Tab-completion matcher) and
+`slash_menu.rs` (9, dropdown ranking + window + ANSI helpers). Helpers in
 `tests/common/mod.rs`.
 
 ## Conventions & gotchas
@@ -99,7 +117,13 @@ strip) and `web_fetch.rs` (10, conversion + local-server fetch). Helpers in
   stripped from outgoing requests; tool results past the recency window (last
   8, ≥2000 chars) and byte-identical duplicate results are elided with
   markers. `FOCKETCODE_ELIDE_OFF` disables, `FOCKETCODE_ELIDE_KEEP_RECENT` /
-  `FOCKETCODE_ELIDE_MIN_CHARS` tune the window. `FOCKETCODE_SUBAGENT_MODEL`
+  `FOCKETCODE_ELIDE_MIN_CHARS` tune the window. **Exception**: on a
+  context-overflow provider error, `Harness.prompt` trims the oldest turns
+  from the stored transcript once (keeping the first user message + recent
+  tail, never splitting tool_use/tool_result pairs, marker message inserted)
+  and retries the turn — `PromptOutcome.recovered_from_overflow` tells the
+  REPL to note it. There is deliberately no LLM-summary compaction (pi /
+  kimi-code have one; we keep it simple). `FOCKETCODE_SUBAGENT_MODEL`
   (`provider:model`, or bare `model` for the current provider) routes
   `task`/`parallel_tasks` sub-agents to a cheaper model. The Anthropic client
   adds ephemeral `cache_control` breakpoints (system + last tool + last
@@ -107,6 +131,11 @@ strip) and `web_fetch.rs` (10, conversion + local-server fetch). Helpers in
   (kimi-coding, minimax) rely on server-side caching.
 - Env-mutating tests set the *same* value from every test or serialize behind
   a lock (`std::env::set_var` is `unsafe` in edition 2024).
+- **Transient provider errors** (429/5xx/overload/timeouts, classified in
+  `recovery.rs`): `Decide.exec` retries up to 2× with fixed backoff — but only
+  if zero tokens have streamed for that call (a retry after partial output
+  would double-print and double-tap). Overflow and fatal errors are never
+  retried in-node.
 - The kimi-coding provider must send `User-Agent: KimiCLI/1.5` (registered in
   `providers.rs`) — the endpoint rejects other user agents.
 - **ESC / Ctrl+C**: `cli.rs` installs a SIGINT watcher over the harness's
@@ -114,10 +143,13 @@ strip) and `web_fetch.rs` (10, conversion + local-server fetch). Helpers in
   turn — ESC or a byte-level ^C cancels the token: the flow aborts, `read_sse`
   stops streaming (clients also have 15s connect / 120s per-read timeouts so
   stalled providers fail instead of hanging), and `bash` kills the child.
-  `Harness.prompt` then re-syncs `shared` (completed rounds survive), appends
-  any tapped partial text as a truncated assistant message, and returns
-  `PromptOutcome { interrupted: true }` — the REPL prints "(turn interrupted —
-  context kept)". A second Ctrl+C (or one at idle) exits with code 130.
+  The token also threads into `task`/`parallel_tasks` sub-agents (tools pass
+  their `ToolContext.signal` through the spawn seams; the swarm's ForkJoin
+  links per-branch child tokens), so one ESC cancels the whole tree
+  cooperatively. `Harness.prompt` then re-syncs `shared` (completed rounds
+  survive), appends any tapped partial text as a truncated assistant message,
+  and returns `PromptOutcome { interrupted: true }` — the REPL prints "(turn
+  interrupted — context kept)". A second Ctrl+C (or one at idle) exits with code 130.
   During line editing rustyline consumes ^C as a keypress before SIGINT fires;
   the watcher's `suspend` flag keeps it from fighting rustyline / --ask /
   read_secret sub-prompts for stdin.
