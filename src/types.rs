@@ -204,12 +204,23 @@ pub struct ToolContext {
     pub get_todos: Option<Arc<dyn Fn() -> Vec<Todo> + Send + Sync>>,
     /// Seam for delegation: the `task` tool calls this to run an isolated
     /// sub-agent. Returns the sub-agent's final assistant text (a summary).
-    pub spawn_sub_agent:
-        Option<Arc<dyn Fn(String, SubAgentType) -> BoxFuture<'static, String> + Send + Sync>>,
+    /// The tool passes its own cancellation token along, so ESC/Ctrl+C aborts
+    /// the sub-agent cooperatively too.
+    pub spawn_sub_agent: Option<
+        Arc<
+            dyn Fn(String, SubAgentType, Option<CancellationToken>) -> BoxFuture<'static, String>
+                + Send
+                + Sync,
+        >,
+    >,
     /// Seam for parallel delegation: the `parallel_tasks` tool calls this to run
     /// N sub-agents concurrently (bounded). One summary per task, in order.
     pub spawn_parallel_sub_agents: Option<
-        Arc<dyn Fn(Vec<String>, Option<usize>) -> BoxFuture<'static, Vec<String>> + Send + Sync>,
+        Arc<
+            dyn Fn(Vec<String>, Option<usize>, Option<CancellationToken>) -> BoxFuture<'static, Vec<String>>
+                + Send
+                + Sync,
+        >,
     >,
 }
 

@@ -849,7 +849,8 @@ fn task_tool() -> ToolDef {
                 } else {
                     SubAgentType::General
                 };
-                Ok(spawn(prompt, ty).await)
+                // Pass our cancellation token: ESC aborts the sub-agent too.
+                Ok(spawn(prompt, ty, ctx.signal.clone()).await)
             })
         },
     )
@@ -914,7 +915,8 @@ fn parallel_tasks_tool() -> ToolDef {
                 let concurrency = num_arg(&args, "concurrency")
                     .filter(|n| *n > 0.0)
                     .map(|n| n as usize);
-                let summaries = spawn(prompts.clone(), concurrency).await;
+                // Pass our cancellation token: ESC aborts the whole swarm too.
+                let summaries = spawn(prompts.clone(), concurrency, ctx.signal.clone()).await;
                 // Number the summaries so the parent can reference each one.
                 Ok(prompts
                     .iter()

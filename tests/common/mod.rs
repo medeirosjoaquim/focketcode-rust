@@ -108,6 +108,29 @@ pub fn deps_for(cwd: &str, script: Vec<AssistantTurn>) -> (Arc<FlowDeps>, AgentS
     deps_for_extra(cwd, script, 10, None)
 }
 
+/// Wire up FlowDeps over an arbitrary client (failure injection etc.).
+pub fn deps_with_client(cwd: &str, client: Arc<dyn LlmClient>) -> (Arc<FlowDeps>, AgentShared) {
+    let tools = default_tools();
+    let mut agent = AgentShared::new(build_system_prompt(cwd, &tools, &[]));
+    agent.messages.push(Message::user_text("do the task"));
+    let deps = Arc::new(FlowDeps {
+        llm: Arc::new(RwLock::new(client)),
+        specs: to_specs(&tools),
+        tools,
+        cwd: cwd.to_string(),
+        emit: Arc::new(|_| {}),
+        confirm: None,
+        max_tool_rounds: 10,
+        stream: None,
+        reasoning: Arc::new(AtomicBool::new(false)),
+        sub_llm: None,
+        injections: None,
+        spawn_sub_agent: None,
+        spawn_parallel_sub_agents: None,
+    });
+    (deps, agent)
+}
+
 pub fn deps_for_extra(
     cwd: &str,
     script: Vec<AssistantTurn>,

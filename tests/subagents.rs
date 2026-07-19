@@ -118,6 +118,7 @@ async fn explore_preset_is_read_only() {
             max_tool_rounds: None,
             preset: SubAgentType::Explore,
         },
+        None,
     )
     .await
     .unwrap();
@@ -141,7 +142,7 @@ async fn general_preset_drops_delegation_keeps_mutators() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_string_lossy().into_owned();
     let fx = fixture(&cwd, vec![text_turn("did the work")]);
-    let summary = run_sub_agent(&fx.deps, "do the thing", SubAgentOptions::general())
+    let summary = run_sub_agent(&fx.deps, "do the thing", SubAgentOptions::general(), None)
         .await
         .unwrap();
     assert_eq!(summary, "did the work");
@@ -184,7 +185,7 @@ async fn sub_agent_runs_tools_on_fresh_transcript() {
             text_turn("wrote sub.txt"),
         ],
     );
-    let summary = run_sub_agent(&fx.deps, "write sub.txt", SubAgentOptions::general())
+    let summary = run_sub_agent(&fx.deps, "write sub.txt", SubAgentOptions::general(), None)
         .await
         .unwrap();
     assert_eq!(summary, "wrote sub.txt");
@@ -217,6 +218,7 @@ async fn swarm_returns_summaries_in_order_with_events() {
             concurrency: Some(2),
             max_tool_rounds: None,
         },
+        None,
     )
     .await
     .unwrap();
@@ -256,31 +258,39 @@ async fn swarm_empty_prompts_short_circuits() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_string_lossy().into_owned();
     let fx = fixture(&cwd, vec![]);
-    let results = run_parallel_sub_agents(&fx.deps, vec![], ParallelSwarmOptions::default())
+    let results = run_parallel_sub_agents(&fx.deps, vec![], ParallelSwarmOptions::default(), None)
         .await
         .unwrap();
     assert!(results.is_empty());
     assert!(fx.events.lock().unwrap().is_empty());
 }
 
-/// The `task` tool routes through ctx.spawn_sub_agent (plumbing check).
+/// The `task` tool routes through ctx.spawn_sub_agent (plumbing check), and
+/// forwards its own cancellation token so ESC aborts the sub-agent too.
 #[tokio::test]
 async fn task_tool_routes_to_spawn_seam() {
+    use focketcode_rs::types::CancellationToken;
     let tool = default_tools()
         .into_iter()
         .find(|t| t.name == "task")
         .unwrap();
     let calls = Arc::new(Mutex::new(vec![]));
     let c = calls.clone();
+    let token = CancellationToken::new();
     let ctx = focketcode_rs::types::ToolContext {
         cwd: "irrelevant".into(),
-        spawn_sub_agent: Some(Arc::new(move |prompt: String, ty: SubAgentType| {
-            let c = c.clone();
-            Box::pin(async move {
-                c.lock().unwrap().push((prompt.clone(), ty));
-                format!("summary of: {prompt}")
-            })
-        })),
+        signal: Some(token.clone()),
+        spawn_sub_agent: Some(Arc::new(
+            move |prompt: String, ty: SubAgentType, signal: Option<CancellationToken>| {
+                let c = c.clone();
+                Box::pin(async move {
+                    // The tool must forward its ToolContext signal.
+                    assert!(signal.is_some(), "task tool dropped the signal");
+                    c.lock().unwrap().push((prompt.clone(), ty));
+                    format!("summary of: {prompt}")
+                })
+            },
+        )),
         ..Default::default()
     };
     let out = (tool.run)(

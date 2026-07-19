@@ -19,15 +19,17 @@
 //!                        transcript and loops.
 //!
 //! focket-rs's `max_steps` cycle guard replaces pi's "don't loop forever"
-//! logic, and its hooks layer is where streaming/permission/tracing plug in.
+//! logic, and its first-class `CancellationToken` is what ESC/Ctrl+C cancels.
+//! Streaming/permission/tracing plug in via constructor-injected [`FlowDeps`]
+//! (emit/confirm closures), not the engine's hooks.
 
 use crate::types::{
     AgentShared, AssistantTurn, BoxFuture, CompleteRequest, ContentBlock, LlmClient, Message,
     PendingToolCall, StreamDelta, SubAgentType, Todo, ToolContext, ToolDef, ToolSpec,
 };
 use focket_rs::{
-    Flow, FlowError, FlowNode, ForkJoin, ForkJoinOps, NodeCore, NodeRef, NodeRunExt, Result,
-    Shared, impl_node_core,
+    CancellationToken, Flow, FlowError, FlowNode, ForkJoin, ForkJoinOps, NodeCore, NodeRef,
+    NodeRunExt, Result, Shared, impl_node_core,
 };
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,12 +126,23 @@ pub struct FlowDeps {
     /// new guidance reaches the model at the next opportunity. None ⇒ no
     /// injection (sub-agents never take the parent's queue).
     pub injections: Option<crate::keys::InjectionQueue>,
-    /// Spawn an isolated sub-agent (the `task` tool). Bounds recursion.
-    pub spawn_sub_agent:
-        Option<Arc<dyn Fn(String, SubAgentType) -> BoxFuture<'static, String> + Send + Sync>>,
+    /// Spawn an isolated sub-agent (the `task` tool). Bounds recursion. The
+    /// calling tool passes its own cancellation token so ESC aborts the
+    /// sub-agent cooperatively too.
+    pub spawn_sub_agent: Option<
+        Arc<
+            dyn Fn(String, SubAgentType, Option<CancellationToken>) -> BoxFuture<'static, String>
+                + Send
+                + Sync,
+        >,
+    >,
     /// Spawn N sub-agents concurrently (the `parallel_tasks` tool).
     pub spawn_parallel_sub_agents: Option<
-        Arc<dyn Fn(Vec<String>, Option<usize>) -> BoxFuture<'static, Vec<String>> + Send + Sync>,
+        Arc<
+            dyn Fn(Vec<String>, Option<usize>, Option<CancellationToken>) -> BoxFuture<'static, Vec<String>>
+                + Send
+                + Sync,
+        >,
     >,
 }
 
@@ -213,16 +226,46 @@ impl FlowNode for Decide {
         };
         let emit = self.deps.emit.clone();
         let reasoning = self.deps.reasoning.load(Ordering::Relaxed);
-        let on_delta = move |d: StreamDelta| match d {
-            StreamDelta::Text { text } => emit(FlowEvent::Text { text }),
-            // Forward thoughts only when the active model is known to reason.
-            StreamDelta::Thinking { text } if reasoning => emit(FlowEvent::Thinking { text }),
-            _ => {}
+        // Set once anything (text, thinking, tool start) has streamed: a retry
+        // past that point would double-print output and double-tap tokens, so
+        // transient retries below only fire on a clean pre-stream failure.
+        let streamed = Arc::new(AtomicBool::new(false));
+        let streamed_flag = streamed.clone();
+        let on_delta = move |d: StreamDelta| {
+            streamed_flag.store(true, Ordering::Relaxed);
+            match d {
+                StreamDelta::Text { text } => emit(FlowEvent::Text { text }),
+                // Forward thoughts only when the active model is known to reason.
+                StreamDelta::Thinking { text } if reasoning => emit(FlowEvent::Thinking { text }),
+                _ => {}
+            }
         };
-        let turn = llm
-            .complete(&req, &on_delta)
-            .await
-            .map_err(|e| FlowError::msg(e.to_string()))?;
+        // Bounded retry on transient provider failures (rate limits, overload,
+        // 5xx, transport). Context-overflow errors are NOT retried here — the
+        // harness trims the transcript and re-runs the whole turn once.
+        const MAX_ATTEMPTS: usize = 3; // initial try + 2 retries
+        let mut attempt = 0usize;
+        let turn = loop {
+            match llm.complete(&req, &on_delta).await {
+                Ok(turn) => break turn,
+                Err(e) => {
+                    attempt += 1;
+                    let retryable = crate::recovery::classify_llm_error(&e.to_string())
+                        == crate::recovery::LlmErrorKind::Transient
+                        && !streamed.load(Ordering::Relaxed)
+                        && attempt < MAX_ATTEMPTS;
+                    if !retryable {
+                        return Err(FlowError::msg(e.to_string()));
+                    }
+                    // The flow's abort race wraps this exec, so ESC still
+                    // interrupts the backoff sleep.
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        500 * attempt as u64,
+                    ))
+                    .await;
+                }
+            }
+        };
         serde_json::to_value(turn).map_err(|e| FlowError::msg(e.to_string()))
     }
 
@@ -640,10 +683,14 @@ impl SubAgentOptions {
 /// so a sub-agent cannot spawn further sub-agents (depth ≤ 1). Sub-agent
 /// progress (tool calls, results, thinking) is forwarded to the parent's
 /// renderer.
+/// `signal` is the caller's cancellation token (from the tool's ToolContext):
+/// ESC/Ctrl+C cancels the sub-flow cooperatively instead of only relying on
+/// the parent's exec future being dropped.
 pub async fn run_sub_agent(
     parent_deps: &Arc<FlowDeps>,
     prompt: &str,
     opts: SubAgentOptions,
+    signal: Option<CancellationToken>,
 ) -> Result<String> {
     let max_tool_rounds = opts
         .max_tool_rounds
@@ -700,7 +747,7 @@ pub async fn run_sub_agent(
     });
 
     let mut shared = agent_to_shared(&agent)?;
-    build_agent_flow(&sub_deps).run(&mut shared, None).await?;
+    build_agent_flow(&sub_deps).run(&mut shared, signal).await?;
     let agent = shared_to_agent(&shared)?;
 
     // Extract the sub-agent's final assistant text as the summary.
@@ -763,7 +810,16 @@ impl FlowNode for SubAgentBranch {
             spawn_parallel_sub_agents: self.deps.spawn_parallel_sub_agents.clone(),
         });
         let (summary, on_error) =
-            match run_sub_agent(&branch_deps, &self.prompt, SubAgentOptions::general()).await {
+            match run_sub_agent(
+                &branch_deps,
+                &self.prompt,
+                SubAgentOptions::general(),
+                // The branch's linked child token (from the ForkJoin's signal):
+                // cancelling the turn cancels every in-flight sub-agent.
+                self.core.signal(),
+            )
+            .await
+            {
                 Ok(s) => (s, None),
                 Err(e) => {
                     let msg = e.to_string();
@@ -849,10 +905,13 @@ impl ForkJoinOps for SwarmOps {
 /// Output serialization: branches buffer their inner events and flush them one
 /// at a time (via a shared lock) as they complete — so even though sub-agents
 /// run in parallel, the terminal output is clean and non-interleaved.
+/// `signal` is the caller's cancellation token; the ForkJoin links per-branch
+/// child tokens to it, so one ESC cancels the whole swarm cooperatively.
 pub async fn run_parallel_sub_agents(
     parent_deps: &Arc<FlowDeps>,
     prompts: Vec<String>,
     opts: ParallelSwarmOptions,
+    signal: Option<CancellationToken>,
 ) -> Result<Vec<String>> {
     if prompts.is_empty() {
         return Ok(vec![]);
@@ -893,7 +952,7 @@ pub async fn run_parallel_sub_agents(
     let t0 = Instant::now();
     let fj_ref: NodeRef = Arc::new(fj);
     let mut shared = serde_json::json!({});
-    fj_ref.run(&mut shared, None).await?;
+    fj_ref.run(&mut shared, signal).await?;
     (parent_deps.emit)(FlowEvent::SwarmEnd {
         count: prompts.len(),
         ms: t0.elapsed().as_millis() as u64,

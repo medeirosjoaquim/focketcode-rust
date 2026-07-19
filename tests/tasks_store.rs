@@ -443,7 +443,7 @@ async fn task_tool_availability_validation() {
         json!({}),
         ToolContext {
             cwd: "irrelevant".into(),
-            spawn_sub_agent: Some(Arc::new(|p, _t| Box::pin(async move { p }))),
+            spawn_sub_agent: Some(Arc::new(|p, _t, _s| Box::pin(async move { p }))),
             ..Default::default()
         },
     )
