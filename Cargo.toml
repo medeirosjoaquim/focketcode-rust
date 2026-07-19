@@ -1,6 +1,6 @@
 [package]
 name = "focketcode-rs"
-version = "1.2.0"
+version = "1.6.0"
 edition = "2024"
 description = "A minimal agentic coding harness built on the focket-rs node-graph engine."
 license = "ISC"
