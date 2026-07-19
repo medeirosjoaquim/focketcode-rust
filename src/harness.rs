@@ -99,7 +99,22 @@ pub fn build_system_prompt(cwd: &str, tools: &[ToolDef], skills: &[Skill]) -> St
         "- For 3+ INDEPENDENT research/review tasks, run them concurrently via",
         "  `parallel_tasks` (much faster than sequential `task` calls). Never share files.",
         "- Be concise. Explain what you did, not what you're about to do.",
-        "- Stop calling tools and answer once the task is complete.",
+        "",
+        "## Finishing the task",
+        "- Deliver the user's request IN FULL. Keep working until every part is",
+        "  implemented, wired together, and verified — do not hand back a partial result.",
+        "- NEVER end your turn having only DESCRIBED a step. If you say you will do",
+        "  something (\"Now I'll write main.js\"), you MUST call the tool to do it in the",
+        "  SAME turn. A described-but-unexecuted step is a bug, not a stopping point.",
+        "- Don't stop to report progress or ask permission for the obvious next step;",
+        "  just take it. Only stop early if you are genuinely BLOCKED and need input —",
+        "  and then say exactly what you need.",
+        "- Before finishing, re-read the user's request and confirm nothing is missing",
+        "  (entry points, wiring, and a working end-to-end result).",
+        "- When — and ONLY when — the ENTIRE task is complete and verified, end your",
+        "  final message with `<<TASK_COMPLETE>>` on its own line. As long as any work",
+        "  remains, keep going and do NOT emit that marker. (For a plain question with",
+        "  no work to do, just answer normally; the marker is not needed.)",
     ]
     .join("\n")
 }
@@ -540,44 +555,89 @@ impl Harness {
 
         let mut shared_json =
             serde_json::to_value(&self.shared).map_err(|e| HarnessError::Serde(e.to_string()))?;
-        // Arm the interrupt slot: the CLI's ESC/Ctrl+C watcher cancels this
-        // token to abort the turn cooperatively.
-        let turn_token = CancellationToken::new();
-        *self.interrupt.lock().unwrap() = Some(turn_token.clone());
-        let mut run_result = self.flow.run(&mut shared_json, Some(turn_token.clone())).await;
-        // Context-overflow recovery: the transcript no longer fits the model's
-        // window. Request-time elision can't fix that, so drop the oldest turns
-        // from the STORED transcript (keeping the original task + recent tail,
-        // tool pairs intact) and retry the turn once. Committed tool rounds
-        // survive in shared_json; the model simply continues from the tail.
+        // Auto-continue loop: a tool-using turn that ends WITHOUT the completion
+        // marker stalled mid-task (the model narrated a step it didn't take, or
+        // hit the per-turn tool budget). Reset the budget, inject a nudge, and
+        // run again — bounded by MAX_CONTINUATIONS so a model that never emits
+        // the marker can't loop forever. See `continuation`.
         let mut recovered_from_overflow = false;
-        if let Err(ref e) = run_result {
-            if !turn_token.is_cancelled()
-                && crate::recovery::classify_llm_error(&e.to_string())
-                    == crate::recovery::LlmErrorKind::ContextOverflow
-            {
-                if let Ok(mut agent) =
-                    serde_json::from_value::<AgentShared>(shared_json.clone())
+        let mut run_result;
+        let mut continuations = 0usize;
+        let turn_token = loop {
+            // Arm a fresh interrupt slot per attempt so ESC/Ctrl+C aborts the
+            // current run (and the continuation loop).
+            let turn_token = CancellationToken::new();
+            *self.interrupt.lock().unwrap() = Some(turn_token.clone());
+            run_result = self.flow.run(&mut shared_json, Some(turn_token.clone())).await;
+            // Context-overflow recovery: the transcript no longer fits the
+            // model's window. Drop the oldest turns from the STORED transcript
+            // (keeping the original task + recent tail, tool pairs intact) and
+            // retry once. Committed rounds survive; the model continues.
+            if let Err(ref e) = run_result {
+                if !turn_token.is_cancelled()
+                    && crate::recovery::classify_llm_error(&e.to_string())
+                        == crate::recovery::LlmErrorKind::ContextOverflow
                 {
-                    if crate::recovery::trim_transcript_for_overflow(&mut agent.messages) {
-                        if let Ok(trimmed) = serde_json::to_value(&agent) {
-                            shared_json = trimmed;
-                            run_result = self
-                                .flow
-                                .run(&mut shared_json, Some(turn_token.clone()))
-                                .await;
-                            recovered_from_overflow = run_result.is_ok();
+                    if let Ok(mut agent) =
+                        serde_json::from_value::<AgentShared>(shared_json.clone())
+                    {
+                        if crate::recovery::trim_transcript_for_overflow(&mut agent.messages) {
+                            if let Ok(trimmed) = serde_json::to_value(&agent) {
+                                shared_json = trimmed;
+                                run_result = self
+                                    .flow
+                                    .run(&mut shared_json, Some(turn_token.clone()))
+                                    .await;
+                                recovered_from_overflow = run_result.is_ok();
+                            }
                         }
                     }
                 }
             }
-        }
-        *self.interrupt.lock().unwrap() = None;
+            *self.interrupt.lock().unwrap() = None;
+
+            // Only a clean, uninterrupted completion is eligible to continue.
+            if run_result.is_err() || turn_token.is_cancelled() {
+                break turn_token;
+            }
+            let Ok(mut agent) = serde_json::from_value::<AgentShared>(shared_json.clone()) else {
+                break turn_token;
+            };
+            let final_text = last_assistant_text_of(&agent.messages);
+            let incomplete_todos = agent
+                .todos
+                .iter()
+                .filter(|t| t.status != crate::types::TodoStatus::Completed)
+                .count();
+            if !crate::continuation::needs_continuation(
+                agent.tool_rounds,
+                self.deps.max_tool_rounds,
+                incomplete_todos,
+                &final_text,
+                continuations,
+            ) {
+                break turn_token;
+            }
+            // Stalled mid-task: reset the tool budget for the next stretch and
+            // inject the continuation nudge, then run again.
+            continuations += 1;
+            agent.tool_rounds = 0;
+            agent
+                .messages
+                .push(Message::user_text(crate::continuation::CONTINUE_NUDGE));
+            shared_json = match serde_json::to_value(&agent) {
+                Ok(v) => v,
+                Err(_) => break turn_token,
+            };
+        };
         // ALWAYS re-sync from the flow's shared state — even on error. Completed
         // rounds (assistant turns, tool results, injected user lines) survive an
         // abort: that's the "context so far".
         self.shared =
             serde_json::from_value(shared_json).map_err(|e| HarnessError::Serde(e.to_string()))?;
+        // Strip the completion marker from the final stored assistant message so
+        // it is never replayed to the model or shown on resume.
+        self.strip_completion_marker();
 
         let interrupted = turn_token.is_cancelled()
             || matches!(&run_result, Err(e) if e.is_aborted());
@@ -619,22 +679,48 @@ impl Harness {
 
     /// The last assistant message's joined text (trimmed), or "".
     fn last_assistant_text(&self) -> String {
-        self.shared
+        last_assistant_text_of(&self.shared.messages)
+    }
+
+    /// Remove the completion marker from the last assistant message's text
+    /// blocks, so it is never replayed to the model or shown on resume.
+    fn strip_completion_marker(&mut self) {
+        if let Some(m) = self
+            .shared
             .messages
-            .iter()
+            .iter_mut()
             .rev()
             .find(|m| m.role == "assistant")
-            .map(|m| {
-                m.content
-                    .iter()
-                    .filter_map(ContentBlock::as_text)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+        {
+            for block in &mut m.content {
+                if let ContentBlock::Text { text } = block {
+                    if crate::continuation::has_marker(text) {
+                        *text = crate::continuation::strip_marker(text);
+                    }
+                }
+            }
+        }
     }
+}
+
+/// The last assistant message's joined text (trimmed), or "" — a free function
+/// so the continuation loop can inspect a decoded `AgentShared` before it is
+/// synced back into the harness.
+fn last_assistant_text_of(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .map(|m| {
+            m.content
+                .iter()
+                .filter_map(ContentBlock::as_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// The outcome of one user turn.

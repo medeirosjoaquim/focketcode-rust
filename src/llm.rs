@@ -891,13 +891,16 @@ impl LlmClient for FakeClient {
                 joined
             };
             format!(
-                "Here's what I found:\n\n```\n{preview}\n```\n\nLet me know if you'd like me to dig deeper."
+                "Here's what I found:\n\n```\n{preview}\n```\n\nLet me know if you'd like me to dig deeper.\n{}",
+                crate::continuation::COMPLETION_MARKER
             )
         } else {
-            "Done. I'm the offline fake model (provider=fake). Ask me to `list files`, \
-             `read <file>`, or `run <command>` and I'll drive the tool loop for real. \
-             Use /models to connect a real provider (Z.AI / Kimi / MiniMax / Anthropic)."
-                .to_string()
+            format!(
+                "Done. I'm the offline fake model (provider=fake). Ask me to `list files`, \
+                 `read <file>`, or `run <command>` and I'll drive the tool loop for real. \
+                 Use /models to connect a real provider (Z.AI / Kimi / MiniMax / Anthropic).\n{}",
+                crate::continuation::COMPLETION_MARKER
+            )
         };
         on_delta(StreamDelta::Text {
             text: summary.clone(),

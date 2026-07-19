@@ -9,6 +9,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod continuation;
 pub mod flow;
 pub mod harness;
 pub mod keys;
