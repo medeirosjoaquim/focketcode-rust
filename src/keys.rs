@@ -29,7 +29,7 @@ pub fn take_injection(queue: &InjectionQueue) -> Option<String> {
     if q.is_empty() { None } else { Some(q.remove(0)) }
 }
 
-struct TermiosGuard {
+pub(crate) struct TermiosGuard {
     fd: i32,
     orig: libc::termios,
 }
@@ -39,6 +39,16 @@ impl TermiosGuard {
     /// reads return within ~100ms and the watcher thread can notice its stop
     /// flag). Output processing is left alone.
     fn enter(fd: i32) -> Option<TermiosGuard> {
+        Self::enter_with(fd, 0, 1)
+    }
+
+    /// Blocking-read variant (VMIN=1, VTIME=0) for interactive raw-mode input
+    /// loops (the slash menu): reads return as soon as one byte is available.
+    pub(crate) fn enter_raw(fd: i32) -> Option<TermiosGuard> {
+        Self::enter_with(fd, 1, 0)
+    }
+
+    fn enter_with(fd: i32, vmin: u8, vtime: u8) -> Option<TermiosGuard> {
         unsafe {
             let mut orig: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(fd, &mut orig) != 0 {
@@ -46,8 +56,8 @@ impl TermiosGuard {
             }
             let mut raw = orig;
             raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
-            raw.c_cc[libc::VMIN] = 0;
-            raw.c_cc[libc::VTIME] = 1;
+            raw.c_cc[libc::VMIN] = vmin;
+            raw.c_cc[libc::VTIME] = vtime;
             if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
                 return None;
             }
