@@ -30,10 +30,12 @@ use std::io::Write as IoWrite;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+/// REPL output. Routes through the pinned layout (falls back to a plain
+/// stdout write when the layout is inactive) so every message — banner,
+/// command results, errors — lands in the scroll region instead of
+/// clobbering the pinned status/prompt rows.
 fn out(s: &str) {
-    let mut o = std::io::stdout().lock();
-    let _ = o.write_all(s.as_bytes());
-    let _ = o.flush();
+    crate::layout::output(s);
 }
 
 fn err_out(s: &str) {
@@ -323,22 +325,165 @@ fn resolve_slash_command(input: &str, skills: &[crate::skills::Skill]) -> Option
     })
 }
 
+/* --------------------------- slash completion ---------------------------- */
+
+/// The slash-menu + completion vocabulary: builtins (with descriptions) +
+/// discovered skills as "/skill:<name>". Sorted by token for stable ranking.
+fn slash_items(skills: &[crate::skills::Skill]) -> Vec<crate::slash_menu::SlashItem> {
+    let mut v = crate::slash_menu::builtin_items();
+    for s in skills {
+        v.push(crate::slash_menu::SlashItem {
+            token: format!("/skill:{}", s.name),
+            desc: s.description.clone(),
+        });
+    }
+    v.sort_by(|a, b| a.token.cmp(&b.token));
+    v
+}
+
+/// Pure candidate matcher behind the rustyline helper (unit-testable without
+/// a TTY). Finds the whitespace-delimited token at `pos`; if it starts with
+/// `/`, returns the token's start offset plus every candidate extending it.
+/// Non-slash tokens (plain text, paths already complete) yield nothing.
+pub fn slash_completions(candidates: &[String], line: &str, pos: usize) -> (usize, Vec<String>) {
+    let pos = pos.min(line.len());
+    let start = line[..pos]
+        .rfind(char::is_whitespace)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let token = &line[start..pos];
+    if !token.starts_with('/') {
+        return (pos, vec![]);
+    }
+    let matches = candidates
+        .iter()
+        .filter(|c| c.starts_with(token))
+        .cloned()
+        .collect();
+    (start, matches)
+}
+
+/// rustyline helper: Tab-completes slash commands (builtins + `skill:<name>`)
+/// anywhere in the line, mirroring mid-sentence command resolution.
+struct SlashHelper {
+    candidates: Vec<String>,
+}
+
+impl rustyline::completion::Completer for SlashHelper {
+    type Candidate = rustyline::completion::Pair;
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
+        let (start, matches) = slash_completions(&self.candidates, line, pos);
+        Ok((
+            start,
+            matches
+                .into_iter()
+                .map(|m| rustyline::completion::Pair {
+                    display: m.clone(),
+                    replacement: m,
+                })
+                .collect(),
+        ))
+    }
+}
+impl rustyline::hint::Hinter for SlashHelper {
+    type Hint = String;
+}
+impl rustyline::highlight::Highlighter for SlashHelper {}
+impl rustyline::validate::Validator for SlashHelper {}
+impl rustyline::Helper for SlashHelper {}
+
+/// The text on either side of the cursor when the `/` dropdown was triggered:
+/// `(prefix, suffix)`. A chosen command is spliced in between them, so `/`
+/// works mid-line (`abc /command xyz`), not just on an empty buffer.
+type MenuTrigger = Arc<Mutex<Option<(String, String)>>>;
+
+/// rustyline key handler: pressing `/` at a *word boundary* (buffer start, or
+/// right after whitespace) records the surrounding text and accepts the line
+/// so the caller can open the live slash dropdown. Anywhere else `/` inserts
+/// normally (returns None).
+///
+/// Keying off buffer/cursor state — not "was `/` the first keystroke" — means
+/// the dropdown opens after clearing earlier text and mid-line, matching how
+/// the reference UI derives its command menu purely from the input value.
+/// See [`slash_menu::read_line`].
+struct OpenMenuOnSlash {
+    trigger: MenuTrigger,
+}
+
+impl rustyline::ConditionalEventHandler for OpenMenuOnSlash {
+    fn handle(
+        &self,
+        _evt: &rustyline::Event,
+        _n: rustyline::RepeatCount,
+        _positive: bool,
+        ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        let line = ctx.line();
+        let pos = ctx.pos().min(line.len());
+        // A word boundary: buffer start or immediately after whitespace.
+        let at_boundary = pos == 0 || line[..pos].ends_with(char::is_whitespace);
+        if at_boundary {
+            *self.trigger.lock().unwrap() =
+                Some((line[..pos].to_string(), line[pos..].to_string()));
+            Some(rustyline::Cmd::AcceptLine)
+        } else {
+            None // mid-token → default: insert '/'
+        }
+    }
+}
+
 /* ------------------------------ line input ------------------------------- */
 
 /// Shared line-input seam for the REPL, --ask confirm, and the /models picker
 /// (one source, never a double-read).
 struct LineReader {
-    rl: Arc<Mutex<rustyline::DefaultEditor>>,
+    rl: Arc<Mutex<rustyline::Editor<SlashHelper, rustyline::history::DefaultHistory>>>,
     /// Pauses the mid-turn key watcher while a sub-prompt owns stdin.
     suspend: crate::keys::SuspendFlag,
+    /// Menu entries (builtins + skills) for the live slash dropdown.
+    slash_items: Vec<crate::slash_menu::SlashItem>,
+    /// Set by [`OpenMenuOnSlash`] when `/` is pressed at a word boundary;
+    /// read (and cleared) around each rustyline call in `next_line`.
+    menu_trigger: MenuTrigger,
 }
 
 impl LineReader {
     fn new() -> rustyline::Result<LineReader> {
+        // List completion: first Tab shows candidates, then cycles.
+        let config = rustyline::Config::builder()
+            .completion_type(rustyline::CompletionType::List)
+            .build();
+        let menu_trigger: MenuTrigger = Arc::new(Mutex::new(None));
+        let mut editor = rustyline::Editor::<SlashHelper, rustyline::history::DefaultHistory>::with_config(config)?;
+        // Bind `/` to open the dropdown at a word boundary.
+        editor.bind_sequence(
+            rustyline::KeyEvent::from('/'),
+            rustyline::EventHandler::Conditional(Box::new(OpenMenuOnSlash {
+                trigger: menu_trigger.clone(),
+            })),
+        );
         Ok(LineReader {
-            rl: Arc::new(Mutex::new(rustyline::DefaultEditor::new()?)),
+            rl: Arc::new(Mutex::new(editor)),
             suspend: new_suspend_flag(),
+            slash_items: vec![],
+            menu_trigger,
         })
+    }
+
+    /// Install slash-command support: the live dropdown menu on a leading `/`
+    /// plus Tab completion of mid-sentence `/`-tokens.
+    fn set_slash_candidates(&mut self, items: Vec<crate::slash_menu::SlashItem>) {
+        let tokens: Vec<String> = items.iter().map(|i| i.token.clone()).collect();
+        self.rl
+            .lock()
+            .unwrap()
+            .set_helper(Some(SlashHelper { candidates: tokens }));
+        self.slash_items = items;
     }
 
     /// The flag that pauses the mid-turn key watcher while a prompt owns stdin.
@@ -349,19 +494,44 @@ impl LineReader {
     async fn next_line(&self, prompt: &str) -> Option<String> {
         let rl = self.rl.clone();
         let p = prompt.to_string();
+        let items = self.slash_items.clone();
+        let trigger = self.menu_trigger.clone();
         self.suspend.store(true, Ordering::Relaxed);
+        // rustyline / the slash dropdown draw at the current cursor position;
+        // with the pinned layout active that must be the fixed input row (a
+        // no-op when the layout is inactive).
+        crate::layout::goto_input();
         let r = tokio::task::spawn_blocking(move || {
             let mut rl = rl.lock().unwrap();
-            match rl.readline(&p) {
-                Ok(line) => {
-                    let _ = rl.add_history_entry(line.as_str());
-                    Some(line)
+            let recents = crate::menu_history::load_recent_commands();
+            // read_fn: one rustyline read. `/` at a word boundary (see
+            // `OpenMenuOnSlash`) accepts the line and leaves `(prefix, suffix)`
+            // in `trigger` → open the dropdown spliced between them. Anything
+            // else is a plain line.
+            let line = crate::slash_menu::read_line(&p, &items, &recents, |pr, initial| {
+                *trigger.lock().unwrap() = None;
+                let res = if initial.is_empty() {
+                    rl.readline(pr)
+                } else {
+                    rl.readline_with_initial(pr, (initial, ""))
+                };
+                let line = res.ok()?;
+                match trigger.lock().unwrap().take() {
+                    Some((prefix, suffix)) => Some(crate::slash_menu::LineRead::OpenMenu {
+                        prefix,
+                        suffix,
+                    }),
+                    None => Some(crate::slash_menu::LineRead::Line(line)),
                 }
-                Err(_) => None,
-            }
+            })?;
+            let _ = rl.add_history_entry(line.as_str());
+            Some(line)
         })
         .await;
         self.suspend.store(false, Ordering::Relaxed);
+        // Control (and the terminal cursor) is back from rustyline: put the
+        // cursor back in the output region before anything else prints.
+        crate::layout::goto_output();
         r.ok()?
     }
 
@@ -369,6 +539,7 @@ impl LineReader {
     async fn read_secret(&self, prompt: &str) -> String {
         let p = prompt.to_string();
         self.suspend.store(true, Ordering::Relaxed);
+        crate::layout::goto_input();
         let r = tokio::task::spawn_blocking(move || {
             rpassword::prompt_password(&p)
                 .unwrap_or_default()
@@ -377,6 +548,7 @@ impl LineReader {
         })
         .await;
         self.suspend.store(false, Ordering::Relaxed);
+        crate::layout::goto_output();
         r.unwrap_or_default()
     }
 }
@@ -448,6 +620,8 @@ async fn pick_session(cwd: &str, reader: &LineReader) -> Option<String> {
 }
 
 /// A simple line-based `/` command menu. Shows builtins + skills, recents first.
+/// Non-TTY fallback: on a real terminal, typing `/` opens the live
+/// filterable dropdown (`slash_menu`) instead and this never triggers.
 async fn run_command_menu(reader: &LineReader, skills: &[crate::skills::Skill]) -> Option<String> {
     struct Entry {
         label: String,
@@ -464,21 +638,13 @@ async fn run_command_menu(reader: &LineReader, skills: &[crate::skills::Skill]) 
             desc: desc.to_string(),
         });
     };
+    let builtins = crate::slash_menu::builtin_items();
     let desc_for = |name: &str| -> &str {
-        match name {
-            "models" => "pick a provider + model",
-            "status" => "show active model + config",
-            "statusline" => "set/show the status line",
-            "tools" => "list enabled tools",
-            "skills" => "list discovered skills",
-            "sessions" => "list + switch to a past session",
-            "save" => "save the session",
-            "clear" => "clear the transcript",
-            "tasks" => "list persistent tasks",
-            "help" => "show commands",
-            "quit" => "exit",
-            _ => "",
-        }
+        builtins
+            .iter()
+            .find(|i| i.token == format!("/{name}"))
+            .map(|i| i.desc.as_str())
+            .unwrap_or("")
     };
     // Recents first (deduped), then the full list.
     for r in &recents {
@@ -543,7 +709,10 @@ async fn run_interactive(
     continue_session: bool,
     ask: bool,
 ) -> rustyline::Result<()> {
-    let reader = LineReader::new()?;
+    let mut reader = LineReader::new()?;
+    // Live slash menu + Tab completion: builtins + discovered skills
+    // (snapshot at startup — the skill set doesn't change mid-session).
+    reader.set_slash_candidates(slash_items(&harness.skills));
 
     // Resolve the session id + seed transcript. Order: explicit --name >
     // --continue (most recent) > fresh id. JSONL is primary; legacy single-JSON
@@ -660,9 +829,9 @@ async fn run_interactive_with_reader(
             },
         )
         .await;
-        if let Some(text) = &sl_text {
-            out(&format!("\x1b[2m{text}\x1b[0m\n"));
-        }
+        // Pin (or refresh) the status/prompt footer for this round. Falls
+        // back to a no-op linear REPL on a non-TTY or too-short terminal.
+        crate::layout::enter(sl_text.as_deref(), 0);
 
         // Mid-turn input typed while the agent worked takes priority: process
         // queued lines (in order) before asking for fresh input.
@@ -837,7 +1006,7 @@ async fn run_interactive_with_reader(
                                         "  \x1b[35m❯ loading skill: {}\x1b[0m\n\n",
                                         skill.name
                                     ));
-                                    drive_turn(&mut harness, &text, &reader, &session_id, sl_text.as_deref()).await;
+                                    drive_turn(&mut harness, &text, &reader, &session_id).await;
                                 }
                             }
                         }
@@ -884,8 +1053,9 @@ async fn run_interactive_with_reader(
 
         // Drive one agent turn.
         out("\n");
-        drive_turn(&mut harness, &input, &reader, &session_id, sl_text.as_deref()).await;
+        drive_turn(&mut harness, &input, &reader, &session_id).await;
     }
+    crate::layout::exit();
     Ok(())
 }
 
@@ -894,20 +1064,11 @@ async fn run_interactive_with_reader(
 /// into the conversation (injected at the next model call, or processed as
 /// follow-up input after the turn). Then persist the transcript delta.
 ///
-/// Layout: the status line + input row are pinned at the terminal bottom and
-/// turn output scrolls in the region above them (see `layout`).
-async fn drive_turn(
-    harness: &mut Harness,
-    input: &str,
-    reader: &Arc<LineReader>,
-    session_id: &str,
-    status: Option<&str>,
-) {
+/// Layout: the status line + input row stay pinned at the terminal bottom for
+/// the whole session (see `layout`); turn output scrolls in the region above
+/// them — the caller has already entered/refreshed it for this round.
+async fn drive_turn(harness: &mut Harness, input: &str, reader: &Arc<LineReader>, session_id: &str) {
     let renderer = terminal_renderer();
-    // Clear rows occupied by the pre-turn status echo + prompt echo (they are
-    // re-drawn pinned at the bottom by `layout::enter`).
-    let clear_up = status.map(|s| s.lines().count()).unwrap_or(0) + 1;
-    let pinned = crate::layout::enter(status, clear_up);
     let outcome = {
         // Watcher lives exactly for the turn; dropped (terminal restored) here.
         let _watcher = KeyWatcher::start(
@@ -919,13 +1080,13 @@ async fn drive_turn(
             .prompt(input, Arc::new(move |ev: FlowEvent| renderer.on_event(&ev)))
             .await
     };
-    if pinned {
-        crate::layout::exit();
-    }
     match outcome {
         Ok(o) => {
             if o.interrupted {
                 out("\x1b[2m  (turn interrupted — context kept)\x1b[0m\n");
+            }
+            if o.recovered_from_overflow {
+                out("\x1b[2m  (context overflow — oldest turns elided, turn retried)\x1b[0m\n");
             }
         }
         Err(e) => out(&format!("\x1b[31m  Error: {e}\x1b[0m\n")),
