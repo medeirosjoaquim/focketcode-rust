@@ -264,7 +264,8 @@ impl Harness {
                 let refs = refs.clone();
                 Arc::new(
                     move |prompt: String,
-                          ty: SubAgentType|
+                          ty: SubAgentType,
+                          signal: Option<CancellationToken>|
                           -> crate::types::BoxFuture<'static, String> {
                         let weak = weak.clone();
                         let refs = refs.clone();
@@ -286,6 +287,7 @@ impl Harness {
                                     max_tool_rounds: None,
                                     preset: ty,
                                 },
+                                signal,
                             )
                             .await
                             {
@@ -315,7 +317,11 @@ impl Harness {
                     },
                 )
                     as Arc<
-                        dyn Fn(String, SubAgentType) -> crate::types::BoxFuture<'static, String>
+                        dyn Fn(
+                                String,
+                                SubAgentType,
+                                Option<CancellationToken>,
+                            ) -> crate::types::BoxFuture<'static, String>
                             + Send
                             + Sync,
                     >
@@ -325,7 +331,8 @@ impl Harness {
                 let weak = weak.clone();
                 Arc::new(
                     move |prompts: Vec<String>,
-                          concurrency: Option<usize>|
+                          concurrency: Option<usize>,
+                          signal: Option<CancellationToken>|
                           -> crate::types::BoxFuture<'static, Vec<String>> {
                         let weak = weak.clone();
                         Box::pin(async move {
@@ -339,6 +346,7 @@ impl Harness {
                                     concurrency,
                                     max_tool_rounds: None,
                                 },
+                                signal,
                             )
                             .await
                             .unwrap_or_else(|e| vec![format!("Error in swarm: {e}")])
@@ -349,6 +357,7 @@ impl Harness {
                         dyn Fn(
                                 Vec<String>,
                                 Option<usize>,
+                                Option<CancellationToken>,
                             )
                                 -> crate::types::BoxFuture<'static, Vec<String>>
                             + Send
@@ -500,6 +509,10 @@ impl Harness {
     /// tool result stays in the transcript, and any partial streamed text is
     /// appended as a (truncated) assistant message — so the next turn resumes
     /// from exactly where the agent was stopped.
+    ///
+    /// On a context-overflow provider error the turn is retried ONCE after
+    /// trimming the oldest turns from the stored transcript (`recovery`);
+    /// the outcome then carries `recovered_from_overflow: true`.
     pub async fn prompt(
         &mut self,
         text: &str,
@@ -531,7 +544,34 @@ impl Harness {
         // token to abort the turn cooperatively.
         let turn_token = CancellationToken::new();
         *self.interrupt.lock().unwrap() = Some(turn_token.clone());
-        let run_result = self.flow.run(&mut shared_json, Some(turn_token.clone())).await;
+        let mut run_result = self.flow.run(&mut shared_json, Some(turn_token.clone())).await;
+        // Context-overflow recovery: the transcript no longer fits the model's
+        // window. Request-time elision can't fix that, so drop the oldest turns
+        // from the STORED transcript (keeping the original task + recent tail,
+        // tool pairs intact) and retry the turn once. Committed tool rounds
+        // survive in shared_json; the model simply continues from the tail.
+        let mut recovered_from_overflow = false;
+        if let Err(ref e) = run_result {
+            if !turn_token.is_cancelled()
+                && crate::recovery::classify_llm_error(&e.to_string())
+                    == crate::recovery::LlmErrorKind::ContextOverflow
+            {
+                if let Ok(mut agent) =
+                    serde_json::from_value::<AgentShared>(shared_json.clone())
+                {
+                    if crate::recovery::trim_transcript_for_overflow(&mut agent.messages) {
+                        if let Ok(trimmed) = serde_json::to_value(&agent) {
+                            shared_json = trimmed;
+                            run_result = self
+                                .flow
+                                .run(&mut shared_json, Some(turn_token.clone()))
+                                .await;
+                            recovered_from_overflow = run_result.is_ok();
+                        }
+                    }
+                }
+            }
+        }
         *self.interrupt.lock().unwrap() = None;
         // ALWAYS re-sync from the flow's shared state — even on error. Completed
         // rounds (assistant turns, tool results, injected user lines) survive an
@@ -559,6 +599,7 @@ impl Harness {
             return Ok(PromptOutcome {
                 text,
                 interrupted: true,
+                recovered_from_overflow,
             });
         }
         if let Err(e) = run_result {
@@ -572,6 +613,7 @@ impl Harness {
         Ok(PromptOutcome {
             text,
             interrupted: false,
+            recovered_from_overflow,
         })
     }
 
@@ -602,6 +644,10 @@ pub struct PromptOutcome {
     pub text: String,
     /// True when the turn was aborted (ESC/Ctrl+C) before the model finished.
     pub interrupted: bool,
+    /// True when the turn only succeeded after a context-overflow recovery:
+    /// the oldest turns were elided from the stored transcript and the turn
+    /// retried once (see `recovery`).
+    pub recovered_from_overflow: bool,
 }
 
 /// Captures streamed assistant text that hasn't been committed to the
